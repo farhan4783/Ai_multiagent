@@ -39,8 +39,22 @@ from project_marl.core.schemas import (
 from project_marl.graph.builder import ProjectGraphBuilder
 from project_marl.graph.aon_builder import AONGraphBuilder
 from project_marl.models.stgat import STGATModel
-from project_marl.sim.project_env import ProjectSchedulingEnv
+from project_marl.sim.project_env import ProjectSchedulingEnv, PM_WEIGHT_PRESETS
 from project_marl.agents.policies import MultiAgentActorSwarm
+from project_marl.agents.critics import CentralizedCritic
+from project_marl.agents.mappo import load_swarm_and_critic_from_checkpoint
+from project_marl.orchestrator.marl_adapter import (
+    CoordinatorObsAdapter,
+    MARLStepDecision,
+    PM_PRESET_NAMES,
+    DEV_MODE_NAMES,
+)
+from project_marl.orchestrator.calibration import (
+    OnlineExperienceBuffer,
+    MARLTransitionRecord,
+    STGATOutcomeRecord,
+    TelemetryCalibrator,
+)
 from project_marl.workspace.orchestrator import WorkspaceOrchestrator, SandboxedWorkspace
 from project_marl.workspace.llm_client import LLMClient
 from project_marl.memory.vector_store import VectorStore
@@ -68,6 +82,10 @@ class OrchestratorConfig:
     max_port: int = 30000
     default_db_type: str = "sqlite"
     auto_merge_on_complete: bool = True
+    policy_mode: str = "mappo"  # "mappo" or "heuristic"
+    deterministic_policy: bool = True
+    semantic_dim: int = 16
+    enable_experience_recording: bool = True
     seed: int = 42
 
 
@@ -111,17 +129,40 @@ class AutonomousProjectCoordinator:
         self.wiki_graph = WikiGraph()
         self.rag_service = RAGService(self.vector_store, self.wiki_graph)
         self.context_injector = SemanticContextInjector(
-            self.vector_store, self.wiki_graph, self.rag_service
+            self.vector_store,
+            self.wiki_graph,
+            self.rag_service,
+            semantic_dim=self.config.semantic_dim,
         )
+        self.graph_builder.set_context_injector(self.context_injector)
 
-        # 6. Active Agent States & Telemetry
+        # 6. Active Agent States, MARL Policy State & Telemetry
+        self.centralized_critic: Optional[CentralizedCritic] = None
+        self.obs_adapter: Optional[CoordinatorObsAdapter] = None
+        self.experience_buffer = OnlineExperienceBuffer()
+        self.calibrator = TelemetryCalibrator()
+
         self.agent_states: Dict[str, AgentState] = {}
         self.telemetry_history: List[Dict[str, Any]] = []
         self.callbacks: List[Callable[[Dict[str, Any]], None]] = []
 
-        # 7. Predictions & Cache
+        # 7. Predictions, Policy Tracking & Cache
         self.latest_predictions: Dict[str, Any] = {}
+        self.latest_semantic_x: Optional[torch.Tensor] = None
+        self.latest_marl_decisions: Dict[str, Any] = {}
         self.active_tasks_dispatched: Dict[str, str] = {}  # task_id -> agent_id
+        self.task_buffers: Dict[str, float] = {}
+        self.task_initial_estimates: Dict[str, float] = {}
+        self.task_context_notes: Dict[str, str] = {}
+        self.dev_modes: Dict[str, int] = {}
+        self.dev_tasks_completed: Dict[str, int] = {}
+        self.dev_recent_fails: Dict[str, float] = {}
+        self.active_pm_preset: int = 1
+        self.active_pm_preset_name: str = PM_PRESET_NAMES[1]
+        self.active_reward_weights: List[float] = PM_WEIGHT_PRESETS[1].tolist()
+        self.total_conflicts: int = 0
+        self.total_tests_passed: int = 0
+        self.total_regressions: int = 0
         self.llm_client = LLMClient()
 
         self._initialize_agent_states()
@@ -151,10 +192,13 @@ class AutonomousProjectCoordinator:
                 role=AgentRole.DEVELOPER,
                 skills=["python", "ast", "testing"],
             )
+            self.dev_modes[dev_id] = 1
+            self.dev_tasks_completed[dev_id] = 0
+            self.dev_recent_fails[dev_id] = 0.0
 
     def _load_models_if_available(self) -> None:
-        """Loads checkpointed STGAT and MARL weights if present on disk."""
-        # Load STGAT
+        """Loads checkpointed STGAT and CTDE MARL weights if present on disk."""
+        # 1. Load STGAT with semantic projection adapter
         stgat_path = Path(self.config.stgat_checkpoint) if self.config.stgat_checkpoint else None
         if stgat_path and stgat_path.exists():
             try:
@@ -170,12 +214,13 @@ class AutonomousProjectCoordinator:
                     temporal_backend="lstm",
                     temporal_layers=2,
                     dropout=0.0,
+                    semantic_dim=self.config.semantic_dim,
                 )
                 ckpt = torch.load(str(stgat_path), map_location="cpu")
                 state_dict = ckpt.get("model_state_dict", ckpt)
                 self.stgat_model.load_state_dict(state_dict, strict=False)
                 self.stgat_model.eval()
-                logger.info("Loaded STGAT model from %s", stgat_path)
+                logger.info("Loaded STGAT model from %s (semantic_dim=%d)", stgat_path, self.config.semantic_dim)
             except Exception as e:
                 logger.warning("Failed to load STGAT checkpoint: %s. Using initialized model.", e)
 
@@ -187,8 +232,52 @@ class AutonomousProjectCoordinator:
                 spatial_output=48,
                 edge_dim=1,
                 temporal_output=48,
+                semantic_dim=self.config.semantic_dim,
             )
             self.stgat_model.eval()
+
+        # 2. Load CTDE MAPPO Swarm & Centralized Critic
+        marl_path = Path(self.config.marl_checkpoint) if self.config.marl_checkpoint else None
+        if marl_path and marl_path.exists():
+            try:
+                swarm, critic, ckpt_cfg = load_swarm_and_critic_from_checkpoint(
+                    str(marl_path), device="cpu"
+                )
+                swarm.eval()
+                critic.eval()
+                self.marl_swarm = swarm
+                self.centralized_critic = critic
+                self.obs_adapter = CoordinatorObsAdapter(
+                    model_max_tasks=int(ckpt_cfg["max_tasks"]),
+                    model_num_devs=int(ckpt_cfg["num_developers"]),
+                )
+                logger.info(
+                    "Loaded CTDE MARL swarm from %s (max_tasks=%d, num_devs=%d)",
+                    marl_path,
+                    ckpt_cfg["max_tasks"],
+                    ckpt_cfg["num_developers"],
+                )
+            except Exception as e:
+                logger.warning("Failed to load MARL checkpoint: %s. Using initialized swarm.", e)
+
+        if self.marl_swarm is None:
+            adapter = CoordinatorObsAdapter(
+                model_max_tasks=self.config.max_tasks,
+                model_num_devs=self.config.num_developers,
+            )
+            self.marl_swarm = MultiAgentActorSwarm(
+                sched_obs_dim=adapter.sched_obs_dim,
+                risk_obs_dim=adapter.risk_obs_dim,
+                dev_obs_dim=adapter.dev_obs_dim,
+                pm_obs_dim=adapter.pm_obs_dim,
+                num_developers=self.config.num_developers,
+                max_tasks=self.config.max_tasks,
+                share_dev_params=True,
+            )
+            self.marl_swarm.eval()
+            self.centralized_critic = CentralizedCritic(state_dim=adapter.state_dim)
+            self.centralized_critic.eval()
+            self.obs_adapter = adapter
 
     def register_callback(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Registers a listener callback for real-time telemetry events."""
@@ -220,6 +309,9 @@ class AutonomousProjectCoordinator:
         """
         if tasks:
             self.graph_builder.set_tasks(tasks)
+            for t in tasks:
+                self.task_initial_estimates[t.task_id] = float(t.estimated_duration)
+                self.task_buffers.setdefault(t.task_id, 0.0)
 
         if analyze_code and self.repo_dir.exists():
             try:
@@ -268,6 +360,12 @@ class AutonomousProjectCoordinator:
         edge_index = torch.from_numpy(tensors["edge_index"]).long()
         edge_attr = torch.from_numpy(tensors["edge_attr"]).float()
         task_mask = torch.from_numpy(tensors["task_mask"]).bool()
+        semantic_x = (
+            torch.from_numpy(tensors["semantic_x"]).float()
+            if "semantic_x" in tensors
+            else None
+        )
+        self.latest_semantic_x = semantic_x
 
         # Build temporal sequence window, ensuring dimension matches current node count
         if not self.feature_history or self.feature_history[-1].size(0) != num_nodes:
@@ -284,6 +382,7 @@ class AutonomousProjectCoordinator:
                 edge_index=edge_index,
                 edge_attr=edge_attr,
                 task_mask=task_mask,
+                semantic_x=semantic_x,
             )
 
         # Extract numerical arrays
@@ -331,18 +430,19 @@ class AutonomousProjectCoordinator:
         """
         Executes one discrete orchestration dispatch step:
             1. Identifies eligible pending tasks whose predecessors have completed.
-            2. Prioritizes tasks using CPM critical path + STGAT fragility scores.
+            2. Runs live CTDE MARL inference (PM, Risk, Scheduling, Developer actors)
+               when policy_mode == "mappo", or falls back to heuristic dispatch.
             3. Dispatches ready tasks to idle developer worktrees.
-            4. Injects buffer safety margins via RiskAgent.
-            5. Executes physical code modifications, testing, and commits in sandboxes.
-            6. Runs pre-merge AST conflict checks and merges completed branches.
-            7. Updates shared context wiki with API interface drift.
+            4. Executes physical code modifications (with PromptQL context injection),
+               testing, and commits in sandboxes.
+            5. Records realized STGAT outcomes and MARL transitions for online calibration.
+            6. Updates shared context wiki with API interface drift.
         """
         self.current_step += 1
-        logger.info("Executing Orchestration Step %d", self.current_step)
+        logger.info("Executing Orchestration Step %d (policy=%s)", self.current_step, self.config.policy_mode)
 
         # 1. Update CPM schedule and ready task list
-        makespan, critical_path = self.graph_builder.aon_builder.compute_cpm()
+        prev_makespan, _ = self.graph_builder.aon_builder.compute_cpm()
         completed_task_ids = {
             t.task_id for t in self.graph_builder.tasks.values()
             if t.status == ExecutionStatus.COMPLETED
@@ -353,136 +453,385 @@ class AutonomousProjectCoordinator:
             if t.is_ready(completed_task_ids) and t.task_id not in self.active_tasks_dispatched
         ]
 
-        # Sort ready tasks by Priority descending, then Fragility descending, then Slack ascending
-        def sort_key(task: TaskNode) -> Tuple[int, float, float]:
-            fragility = self.latest_predictions.get("task_predictions", {}).get(task.task_id, {}).get("fragility_score", 0.0)
-            return (-task.priority, -fragility, task.total_slack)
-
-        ready_tasks.sort(key=sort_key)
-
-        # 2. Find idle developer agents
-        idle_devs = [
-            dev_id for dev_id, state in self.agent_states.items()
-            if state.role == AgentRole.DEVELOPER and state.is_idle
-        ]
-
         dispatches: List[Dict[str, Any]] = []
+        marl_decision: Optional[MARLStepDecision] = None
 
-        # 3. Dispatch ready tasks to idle developer worktrees
-        for task in list(ready_tasks):
-            if not idle_devs:
-                break
-            dev_id = idle_devs.pop(0)
+        # 2. Policy Decision: CTDE MARL Swarm vs Heuristic
+        if (
+            self.config.policy_mode == "mappo"
+            and self.marl_swarm is not None
+            and self.obs_adapter is not None
+            and self.graph_builder.tasks
+        ):
+            marl_decision = self.obs_adapter.select_actions(
+                swarm=self.marl_swarm,
+                critic=self.centralized_critic,
+                graph_builder=self.graph_builder,
+                agent_states=self.agent_states,
+                active_dispatches=self.active_tasks_dispatched,
+                latest_predictions=self.latest_predictions,
+                task_buffers=self.task_buffers,
+                dev_modes=self.dev_modes,
+                active_weights=np.array(self.active_reward_weights, dtype=np.float32),
+                current_step=self.current_step,
+                deterministic=self.config.deterministic_policy,
+                total_conflicts=self.total_conflicts,
+                total_tests_passed=self.total_tests_passed,
+                total_regressions=self.total_regressions,
+                dev_tasks_completed=self.dev_tasks_completed,
+                dev_recent_fails=self.dev_recent_fails,
+            )
 
-            # Provision physical isolated sandbox workspace
-            workspace = self._provision_agent_sandbox(dev_id, task)
-            self.active_tasks_dispatched[task.task_id] = dev_id
+            # Apply PM Agent reward arbitration preset
+            self.active_pm_preset = marl_decision.pm_preset
+            self.active_pm_preset_name = marl_decision.pm_preset_name
+            self.active_reward_weights = marl_decision.reward_weights
 
-            task.status = ExecutionStatus.IN_PROGRESS
-            task.assigned_agent_id = dev_id
-            self.agent_states[dev_id].is_idle = False
-            self.agent_states[dev_id].current_task_id = task.task_id
-            self.agent_states[dev_id].worktree_path = workspace.worktree_path
-            self.agent_states[dev_id].allocated_port = workspace.resources.ports.primary_port
+            # Apply Developer Agent execution mode choices
+            for did, mode in marl_decision.dev_modes.items():
+                self.dev_modes[did] = mode
 
-            # Check if RiskAgent recommends buffer insertion
-            fragility = self.latest_predictions.get("task_predictions", {}).get(task.task_id, {}).get("fragility_score", 0.0)
-            buffer_hours = 0.0
-            if fragility > 1.2 or task.is_critical:
-                buffer_hours = round(task.estimated_duration * 0.20, 1)
-                task.estimated_duration += buffer_hours
-                logger.info("RiskAgent injected +%.1fh buffer to fragile task %s", buffer_hours, task.task_id)
+            # Apply Risk Agent buffer injection
+            if marl_decision.risk_target_task_id and marl_decision.risk_buffer_hours > 0.0:
+                risk_tid = marl_decision.risk_target_task_id
+                risk_task = self.graph_builder.tasks.get(risk_tid)
+                if risk_task and risk_task.status == ExecutionStatus.PENDING:
+                    risk_task.estimated_duration += marl_decision.risk_buffer_hours
+                    self.task_buffers[risk_tid] = self.task_buffers.get(risk_tid, 0.0) + marl_decision.risk_buffer_hours
+                    logger.info(
+                        "MARL RiskActor injected +%.1fh buffer to task %s",
+                        marl_decision.risk_buffer_hours,
+                        risk_tid,
+                    )
 
-            dispatches.append({
-                "task_id": task.task_id,
-                "agent_id": dev_id,
-                "worktree_path": workspace.worktree_path,
-                "primary_port": workspace.resources.ports.primary_port,
-                "buffer_injected": buffer_hours,
-            })
+            # Apply Scheduling Agent dispatches
+            for tid, dev_id in marl_decision.dispatches:
+                task = self.graph_builder.tasks[tid]
+                dev_mode = self.dev_modes.get(dev_id, 1)
+                workspace = self._provision_agent_sandbox(dev_id, task, execution_mode=dev_mode)
+                self.active_tasks_dispatched[task.task_id] = dev_id
 
-        # 4. Advance progress on active workspaces
+                task.status = ExecutionStatus.IN_PROGRESS
+                task.assigned_agent_id = dev_id
+                self.agent_states[dev_id].is_idle = False
+                self.agent_states[dev_id].current_task_id = task.task_id
+                self.agent_states[dev_id].worktree_path = workspace.worktree_path
+                self.agent_states[dev_id].allocated_port = workspace.resources.ports.primary_port
+
+                dispatches.append({
+                    "task_id": task.task_id,
+                    "agent_id": dev_id,
+                    "worktree_path": workspace.worktree_path,
+                    "primary_port": workspace.resources.ports.primary_port,
+                    "execution_mode": DEV_MODE_NAMES.get(dev_mode, "Balanced"),
+                    "buffer_injected": self.task_buffers.get(task.task_id, 0.0),
+                })
+
+            self.latest_marl_decisions = {
+                "policy_mode": "mappo",
+                "pm_preset": marl_decision.pm_preset,
+                "pm_preset_name": marl_decision.pm_preset_name,
+                "reward_weights": marl_decision.reward_weights,
+                "risk_target_task_id": marl_decision.risk_target_task_id,
+                "risk_buffer_hours": marl_decision.risk_buffer_hours,
+                "dev_modes": {
+                    k: DEV_MODE_NAMES.get(v, "Balanced")
+                    for k, v in marl_decision.dev_modes.items()
+                },
+                "state_value": round(marl_decision.state_value, 4),
+            }
+        else:
+            # Heuristic fallback mode
+            def sort_key(task: TaskNode) -> Tuple[int, float, float]:
+                fragility = self.latest_predictions.get("task_predictions", {}).get(task.task_id, {}).get("fragility_score", 0.0)
+                return (-task.priority, -fragility, task.total_slack)
+
+            ready_tasks.sort(key=sort_key)
+
+            idle_devs = [
+                dev_id for dev_id, state in self.agent_states.items()
+                if state.role == AgentRole.DEVELOPER and state.is_idle
+            ]
+
+            for task in list(ready_tasks):
+                if not idle_devs:
+                    break
+                dev_id = idle_devs.pop(0)
+                workspace = self._provision_agent_sandbox(dev_id, task)
+                self.active_tasks_dispatched[task.task_id] = dev_id
+
+                task.status = ExecutionStatus.IN_PROGRESS
+                task.assigned_agent_id = dev_id
+                self.agent_states[dev_id].is_idle = False
+                self.agent_states[dev_id].current_task_id = task.task_id
+                self.agent_states[dev_id].worktree_path = workspace.worktree_path
+                self.agent_states[dev_id].allocated_port = workspace.resources.ports.primary_port
+
+                fragility = self.latest_predictions.get("task_predictions", {}).get(task.task_id, {}).get("fragility_score", 0.0)
+                buffer_hours = 0.0
+                if fragility > 1.2 or task.is_critical:
+                    buffer_hours = round(task.estimated_duration * 0.20, 1)
+                    task.estimated_duration += buffer_hours
+                    self.task_buffers[task.task_id] = self.task_buffers.get(task.task_id, 0.0) + buffer_hours
+                    logger.info("RiskAgent heuristic injected +%.1fh buffer to fragile task %s", buffer_hours, task.task_id)
+
+                dispatches.append({
+                    "task_id": task.task_id,
+                    "agent_id": dev_id,
+                    "worktree_path": workspace.worktree_path,
+                    "primary_port": workspace.resources.ports.primary_port,
+                    "execution_mode": DEV_MODE_NAMES.get(self.dev_modes.get(dev_id, 1), "Balanced"),
+                    "buffer_injected": buffer_hours,
+                })
+
+            self.latest_marl_decisions = {
+                "policy_mode": "heuristic",
+                "pm_preset": self.active_pm_preset,
+                "pm_preset_name": self.active_pm_preset_name,
+                "reward_weights": self.active_reward_weights,
+            }
+
+        # 3. Advance progress on active workspaces
         completed_this_step: List[str] = []
+        failures_this_step = 0
         for task_id, dev_id in list(self.active_tasks_dispatched.items()):
             task = self.graph_builder.tasks[task_id]
             task.elapsed_duration += 1.0
 
-            # Execute code development in sandbox via MCP runner
-            self._execute_sandbox_work(dev_id, task)
+            # Execute code development in sandbox via MCP runner + PromptQL context
+            exec_ok = self._execute_sandbox_work(dev_id, task)
+            if not exec_ok:
+                failures_this_step += 1
+                self.total_regressions += 1
+                self.dev_recent_fails[dev_id] = 1.0
+            else:
+                self.dev_recent_fails[dev_id] = max(0.0, self.dev_recent_fails.get(dev_id, 0.0) - 0.2)
 
             # Check if task duration completed
             if task.elapsed_duration >= task.estimated_duration:
-                # Task finished: verify conflicts and merge
+                # Task finished: verify conflicts, record STGAT outcome, and merge
                 merge_ok = self._finalize_task_sandbox(dev_id, task)
                 if merge_ok:
                     task.status = ExecutionStatus.COMPLETED
                     completed_this_step.append(task_id)
+                    self.total_tests_passed += 1
+                    self.dev_tasks_completed[dev_id] = self.dev_tasks_completed.get(dev_id, 0) + 1
                     del self.active_tasks_dispatched[task_id]
                     self.agent_states[dev_id].is_idle = True
                     self.agent_states[dev_id].current_task_id = None
                     self.agent_states[dev_id].worktree_path = None
                     self.agent_states[dev_id].allocated_port = None
 
-        # 5. Recompute predictions and snapshot features
-        self.graph_builder.aon_builder.compute_cpm()
+                    if self.config.enable_experience_recording:
+                        self._record_stgat_outcome(task, prev_makespan, exec_ok)
+
+        # 4. Recompute predictions and snapshot features
+        makespan, _ = self.graph_builder.aon_builder.compute_cpm()
         self._record_feature_snapshot()
         predictions = self.compute_stgat_predictions()
 
+        # 5. Compute step reward and record MARL transition for online calibration
+        all_done = (
+            bool(self.graph_builder.tasks)
+            and all(t.status == ExecutionStatus.COMPLETED for t in self.graph_builder.tasks.values())
+        )
+        if marl_decision is not None and self.config.enable_experience_recording:
+            step_reward = self._compute_step_reward(
+                prev_makespan=prev_makespan,
+                new_makespan=makespan,
+                completed_count=len(completed_this_step),
+                failures_count=failures_this_step,
+            )
+            self.experience_buffer.add_marl_transition(
+                MARLTransitionRecord(
+                    step=self.current_step,
+                    global_state=marl_decision.global_state,
+                    observations=marl_decision.raw_observations,
+                    actions=marl_decision.raw_actions,
+                    log_probs=marl_decision.raw_log_probs,
+                    action_masks=marl_decision.raw_action_masks,
+                    state_value=marl_decision.state_value,
+                    reward=step_reward,
+                    done=all_done,
+                )
+            )
+
         step_summary = {
             "step": self.current_step,
+            "policy_mode": self.config.policy_mode if marl_decision is not None else "heuristic",
+            "pm_preset": self.active_pm_preset,
+            "pm_preset_name": self.active_pm_preset_name,
+            "reward_weights": self.active_reward_weights,
+            "marl_decisions": self.latest_marl_decisions,
             "dispatches": dispatches,
             "completed_tasks": completed_this_step,
             "active_tasks_count": len(self.active_tasks_dispatched),
             "pending_tasks_count": len([t for t in self.graph_builder.tasks.values() if t.status == ExecutionStatus.PENDING]),
             "completed_tasks_total": len([t for t in self.graph_builder.tasks.values() if t.status == ExecutionStatus.COMPLETED]),
             "predicted_makespan": predictions.get("predicted_makespan_hrs", makespan),
+            "experience_buffer": self.experience_buffer.summary(),
         }
 
         self.emit_telemetry("STEP_COMPLETED", step_summary)
         return step_summary
 
-    def _provision_agent_sandbox(self, agent_id: str, task: TaskNode) -> SandboxedWorkspace:
+    def _compute_step_reward(
+        self,
+        prev_makespan: float,
+        new_makespan: float,
+        completed_count: int,
+        failures_count: int,
+    ) -> float:
+        """Computes multi-objective step reward matching ProjectSchedulingEnv formulation."""
+        w = self.active_reward_weights
+        makespan_delta = max(0.0, new_makespan - prev_makespan)
+        r_makespan = -makespan_delta
+        r_risk = -float(self.latest_predictions.get("avg_fragility", 0.0))
+        r_conflict = 0.0
+        idle_devs = sum(
+            1 for st in self.agent_states.values()
+            if st.role == AgentRole.DEVELOPER and st.is_idle
+        )
+        completed_ids = {
+            t.task_id for t in self.graph_builder.tasks.values()
+            if t.status == ExecutionStatus.COMPLETED
+        }
+        ready_cnt = sum(
+            1 for t in self.graph_builder.tasks.values()
+            if t.is_ready(completed_ids) and t.task_id not in self.active_tasks_dispatched
+        )
+        r_idle = -float(idle_devs) if ready_cnt > 0 else 0.0
+        r_quality = (1.5 * completed_count) - (2.0 * failures_count)
+        return float(
+            w[0] * r_makespan
+            + w[1] * r_risk
+            + w[2] * r_conflict
+            + w[3] * r_idle
+            + w[4] * r_quality
+        )
+
+    def _record_stgat_outcome(
+        self,
+        completed_task: TaskNode,
+        realized_makespan: float,
+        tests_passed: bool,
+    ) -> None:
+        """Captures realized task delay and graph snapshot for STGAT online calibration."""
+        if not self.graph_builder.tasks or not self.feature_history:
+            return
+        tensors = self.graph_builder.to_tensors()
+        num_nodes = tensors["num_nodes"]
+        if num_nodes == 0:
+            return
+
+        x_seq = [t.clone() for t in self.feature_history]
+        if x_seq[-1].size(0) != num_nodes:
+            x_seq = [torch.from_numpy(tensors["x"]).float()]
+        while len(x_seq) < self.config.temporal_window:
+            x_seq.insert(0, x_seq[0].clone())
+
+        sem_x = (
+            torch.from_numpy(tensors["semantic_x"]).float()
+            if "semantic_x" in tensors
+            else None
+        )
+        edge_index = torch.from_numpy(tensors["edge_index"]).long()
+        edge_attr = torch.from_numpy(tensors["edge_attr"]).float()
+        task_mask = torch.from_numpy(tensors["task_mask"]).bool()
+
+        gt_delay = torch.zeros((num_nodes, 1), dtype=torch.float32)
+        gt_crit = torch.zeros((num_nodes, 1), dtype=torch.float32)
+        for tid, idx in self.graph_builder.node_to_idx.items():
+            if tid in self.graph_builder.tasks:
+                t_obj = self.graph_builder.tasks[tid]
+                init_est = self.task_initial_estimates.get(tid, t_obj.estimated_duration)
+                realized_delta = max(0.0, t_obj.elapsed_duration - init_est)
+                gt_delay[idx, 0] = realized_delta
+                gt_crit[idx, 0] = 1.0 if t_obj.is_critical else 0.0
+
+        init_est_c = self.task_initial_estimates.get(
+            completed_task.task_id, completed_task.estimated_duration
+        )
+        actual_delay = max(0.0, completed_task.elapsed_duration - init_est_c)
+        pred_delay = float(
+            self.latest_predictions.get("task_predictions", {})
+            .get(completed_task.task_id, {})
+            .get("delay_mean_hrs", 0.0)
+        )
+
+        self.experience_buffer.add_stgat_outcome(
+            STGATOutcomeRecord(
+                task_id=completed_task.task_id,
+                x_seq=x_seq,
+                semantic_x=sem_x,
+                edge_index=edge_index,
+                edge_attr=edge_attr,
+                task_mask=task_mask,
+                target_delay=gt_delay,
+                target_is_critical=gt_crit,
+                target_makespan=torch.tensor([realized_makespan], dtype=torch.float32),
+                predicted_delay=pred_delay,
+                actual_delay=actual_delay,
+                tests_passed=tests_passed,
+            )
+        )
+
+    def _provision_agent_sandbox(
+        self,
+        agent_id: str,
+        task: TaskNode,
+        execution_mode: Optional[int] = None,
+    ) -> SandboxedWorkspace:
         """Provisions an isolated Git worktree and resource sandbox."""
-        # Determine execution mode from task fragility
-        fragility = self.latest_predictions.get("task_predictions", {}).get(task.task_id, {}).get("fragility_score", 0.0)
-        mode = 2 if fragility > 1.5 else (0 if task.priority <= 2 else 1)
+        if execution_mode is None:
+            fragility = self.latest_predictions.get("task_predictions", {}).get(task.task_id, {}).get("fragility_score", 0.0)
+            execution_mode = 2 if fragility > 1.5 else (0 if task.priority <= 2 else 1)
 
         workspace = self.workspace_orchestrator.provision_workspace(
             agent_id=agent_id,
             task_id=task.task_id,
-            execution_mode=mode,
+            execution_mode=execution_mode,
         )
         return workspace
 
-    def _execute_sandbox_work(self, agent_id: str, task: TaskNode) -> None:
-        """Simulates or performs code development inside the agent worktree."""
+    def _execute_sandbox_work(self, agent_id: str, task: TaskNode) -> bool:
+        """Performs code development inside the agent worktree with PromptQL context injection."""
         key = (agent_id, task.task_id)
         workspace = self.workspace_orchestrator._workspaces.get(key)
         if not workspace:
-            return
+            return True
+
+        # Ensure runner uses the latest DeveloperActor execution mode
+        if agent_id in self.dev_modes:
+            workspace.runner.execution_mode = self.dev_modes[agent_id]
+
+        # Generate and cache PromptQL shared organizational memory context
+        context_notes = self.context_injector.generate_agent_prompt_context(agent_id, task)
+        self.task_context_notes[task.task_id] = context_notes
 
         # Prepare modifications for impacted modules
         mod_files = {}
         for mod_id in task.impacted_modules:
             target_path = mod_id if mod_id.endswith(".py") else f"{mod_id}.py"
-            # Read existing file content if available in worktree
             read_res = workspace.mcp_server.read_file(target_path)
             existing_code = read_res.content if not read_res.is_error else ""
 
-            # Synthesize updated code via LLMClient (with fallback)
             synthesized = self.llm_client.synthesize_code(
                 task_title=task.title,
                 task_description=task.description,
                 file_path=target_path,
                 existing_code=existing_code,
+                context_notes=context_notes,
             )
             mod_files[target_path] = synthesized
 
         if mod_files:
-            workspace.runner.apply_code_modifications(
+            exec_res = workspace.runner.apply_code_modifications(
                 modifications=mod_files,
                 commit_message=f"feat({task.task_id}): {task.title} by {agent_id}",
             )
+            return bool(exec_res.success and exec_res.tests_passed)
+        return True
 
     def _finalize_task_sandbox(self, agent_id: str, task: TaskNode) -> bool:
         """
@@ -629,6 +978,12 @@ class AutonomousProjectCoordinator:
         return {
             "project_id": self.config.project_id,
             "current_step": self.current_step,
+            "policy_mode": self.config.policy_mode,
+            "pm_preset": self.active_pm_preset,
+            "pm_preset_name": self.active_pm_preset_name,
+            "reward_weights": self.active_reward_weights,
+            "marl_decisions": self.latest_marl_decisions,
+            "experience_buffer": self.experience_buffer.summary(),
             "makespan": state.project_makespan,
             "critical_path": state.critical_path,
             "total_slack": state.total_project_slack,
@@ -665,7 +1020,7 @@ class AutonomousProjectCoordinator:
         """Returns status of all swarm agents and active worktrees."""
         results = []
         for aid, st in self.agent_states.items():
-            results.append({
+            entry: Dict[str, Any] = {
                 "agent_id": aid,
                 "role": st.role.value,
                 "is_idle": st.is_idle,
@@ -674,7 +1029,11 @@ class AutonomousProjectCoordinator:
                 "worktree_path": st.worktree_path,
                 "health_score": st.health_score,
                 "skills": st.skills,
-            })
+            }
+            if st.role == AgentRole.DEVELOPER:
+                mode_idx = self.dev_modes.get(aid, 1)
+                entry["execution_mode"] = DEV_MODE_NAMES.get(mode_idx, "Balanced")
+            results.append(entry)
         return results
 
     def query_memory(self, query_text: str, top_k: int = 3, target_module: Optional[str] = None):
@@ -682,11 +1041,49 @@ class AutonomousProjectCoordinator:
         query = ContextQuery(query_text=query_text, top_k=top_k, target_module=target_module)
         return self.rag_service.query(query)
 
+    def calibrate_from_experience(
+        self,
+        stgat_epochs: int = 3,
+        ppo_epochs: int = 3,
+    ) -> Dict[str, Any]:
+        """Runs incremental sim-to-real fine-tuning on STGAT and MAPPO from recorded telemetry."""
+        stgat_metrics: Dict[str, Any] = {"status": "skipped", "reason": "no_model"}
+        if self.stgat_model is not None:
+            stgat_metrics = self.calibrator.calibrate_stgat(
+                self.stgat_model,
+                self.experience_buffer.stgat_outcomes,
+                epochs=stgat_epochs,
+            )
+
+        marl_metrics: Dict[str, Any] = {"status": "skipped", "reason": "no_swarm"}
+        if self.marl_swarm is not None and self.centralized_critic is not None:
+            marl_metrics = self.calibrator.calibrate_mappo(
+                self.marl_swarm,
+                self.centralized_critic,
+                self.experience_buffer.marl_transitions,
+                ppo_epochs=ppo_epochs,
+            )
+
+        result = {"stgat": stgat_metrics, "mappo": marl_metrics}
+        self.emit_telemetry("MODELS_CALIBRATED", result)
+        return result
+
+    def export_experience_buffer(self, filepath: str) -> Dict[str, Any]:
+        """Persists recorded online telemetry experience buffer to disk."""
+        self.experience_buffer.save(filepath)
+        return {"status": "saved", "filepath": filepath, **self.experience_buffer.summary()}
+
     def reset(self, new_tasks: Optional[List[TaskNode]] = None) -> None:
         """Resets the coordinator and tears down all active worktrees."""
         self.workspace_orchestrator.teardown_all()
         self.active_tasks_dispatched.clear()
+        self.task_buffers.clear()
+        self.task_context_notes.clear()
+        self.latest_marl_decisions.clear()
         self.current_step = 0
+        self.total_conflicts = 0
+        self.total_tests_passed = 0
+        self.total_regressions = 0
         self.telemetry_history.clear()
         self._initialize_agent_states()
         if new_tasks:

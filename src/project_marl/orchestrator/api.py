@@ -115,12 +115,14 @@ def create_app(coordinator: Optional[AutonomousProjectCoordinator] = None) -> Fa
         return {
             "status": "healthy",
             "project_id": coord.config.project_id,
+            "policy_mode": coord.config.policy_mode,
             "step": coord.current_step,
             "active_workspaces": len(coord.active_tasks_dispatched),
             "total_tasks": len(coord.graph_builder.tasks),
             "total_modules": len(coord.graph_builder.modules),
             "vector_store_docs": coord.vector_store.size,
             "wiki_nodes": len(coord.wiki_graph.nodes),
+            "experience_buffer": coord.experience_buffer.summary(),
             "uptime_seconds": time.time(),
         }
 
@@ -209,6 +211,14 @@ def create_app(coordinator: Optional[AutonomousProjectCoordinator] = None) -> Fa
         """Resets the orchestrator and tears down all active worktrees."""
         coord.reset()
         return {"status": "success", "message": "Orchestrator reset completed."}
+
+    @app.post("/api/orchestrator/calibrate")
+    def calibrate_orchestrator(
+        stgat_epochs: int = Query(default=3, ge=1, le=20),
+        ppo_epochs: int = Query(default=3, ge=1, le=20),
+    ) -> Dict[str, Any]:
+        """Runs incremental sim-to-real calibration on STGAT and MAPPO from live telemetry."""
+        return coord.calibrate_from_experience(stgat_epochs=stgat_epochs, ppo_epochs=ppo_epochs)
 
     # -------------------------------------------------------------
     # WebSocket Streaming Endpoint

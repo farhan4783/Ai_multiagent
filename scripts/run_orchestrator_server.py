@@ -34,6 +34,8 @@ def main() -> None:
     parser.add_argument("--repo-dir", type=str, default=".", help="Base repository directory")
     parser.add_argument("--developers", type=int, default=3, help="Number of parallel developer agents")
     parser.add_argument("--stgat-checkpoint", type=str, default="checkpoints/best_stgat.pt", help="STGAT model checkpoint")
+    parser.add_argument("--marl-checkpoint", type=str, default="checkpoints/mappo_latest.pt", help="MAPPO swarm checkpoint")
+    parser.add_argument("--policy", type=str, choices=["mappo", "heuristic"], default="mappo", help="Dispatch policy mode")
     parser.add_argument("--reload", action="store_true", help="Enable uvicorn hot reloading")
     args = parser.parse_args()
 
@@ -44,7 +46,9 @@ def main() -> None:
     print(f"  Port:             {args.port}")
     print(f"  Repository:       {Path(args.repo_dir).resolve()}")
     print(f"  Developer Agents: {args.developers}")
+    print(f"  Policy Mode:      {args.policy}")
     print(f"  STGAT Checkpoint: {args.stgat_checkpoint}")
+    print(f"  MARL Checkpoint:  {args.marl_checkpoint}")
     print("=" * 70 + "\n")
 
     cfg = OrchestratorConfig(
@@ -52,6 +56,8 @@ def main() -> None:
         repo_dir=args.repo_dir,
         num_developers=args.developers,
         stgat_checkpoint=args.stgat_checkpoint,
+        marl_checkpoint=args.marl_checkpoint,
+        policy_mode=args.policy,
     )
     coordinator = AutonomousProjectCoordinator(cfg)
 

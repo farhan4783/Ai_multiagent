@@ -163,8 +163,18 @@ class STGATModel(nn.Module):
         temporal_backend: str = "lstm",
         temporal_layers: int = 2,
         dropout: float = 0.1,
+        semantic_dim: int = 0,
     ) -> None:
         super().__init__()
+        self.semantic_dim = semantic_dim
+        if semantic_dim > 0:
+            self.semantic_proj: Optional[nn.Linear] = nn.Linear(semantic_dim, node_feature_dim)
+            nn.init.normal_(self.semantic_proj.weight, mean=0.0, std=0.05)
+            nn.init.zeros_(self.semantic_proj.bias)
+            self.semantic_gate: Optional[nn.Parameter] = nn.Parameter(torch.tensor(0.0))
+        else:
+            self.semantic_proj = None
+            self.semantic_gate = None
 
         # Spatial encoder: processes each graph snapshot
         self.spatial_encoder = SpatialGATEncoder(
@@ -198,6 +208,7 @@ class STGATModel(nn.Module):
         edge_index: torch.Tensor,
         edge_attr: Optional[torch.Tensor] = None,
         task_mask: Optional[torch.Tensor] = None,
+        semantic_x: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Full forward pass through STGAT.
@@ -209,6 +220,7 @@ class STGATModel(nn.Module):
             edge_index: Edge index [2, num_edges] (assumed static across window).
             edge_attr: Edge attributes [num_edges, edge_dim] (optional).
             task_mask: Boolean mask for task nodes [num_nodes] (optional).
+            semantic_x: Optional semantic context matrix [num_nodes, semantic_dim].
 
         Returns:
             Dictionary containing:
@@ -224,9 +236,14 @@ class STGATModel(nn.Module):
         z_list = []
         last_alpha = None
 
+        sem_delta: Optional[torch.Tensor] = None
+        if self.semantic_proj is not None and semantic_x is not None and self.semantic_gate is not None:
+            sem_delta = torch.tanh(self.semantic_proj(semantic_x)) * torch.sigmoid(self.semantic_gate)
+
         # Spatial encoding for each time step
         for t in range(T):
-            z_t, alpha_t = self.spatial_encoder(x_seq[t], edge_index, edge_attr)
+            x_t = x_seq[t] + sem_delta if sem_delta is not None else x_seq[t]
+            z_t, alpha_t = self.spatial_encoder(x_t, edge_index, edge_attr)
             z_list.append(z_t)
             last_alpha = alpha_t
 
@@ -265,12 +282,13 @@ class STGATModel(nn.Module):
         edge_index: torch.Tensor,
         edge_attr: Optional[torch.Tensor] = None,
         task_mask: Optional[torch.Tensor] = None,
+        semantic_x: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Convenience method for a single graph snapshot (T=1).
         Wraps x into a single-element sequence.
         """
-        return self.forward([x], edge_index, edge_attr, task_mask)
+        return self.forward([x], edge_index, edge_attr, task_mask, semantic_x=semantic_x)
 
     def _compute_fragility(
         self,

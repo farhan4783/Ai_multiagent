@@ -314,10 +314,21 @@ class MAPPOTrainer:
         return metrics
 
     def save_checkpoint(self, filepath: str) -> None:
-        """Saves weights of actor swarm and centralized critic."""
-        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        """Saves weights of actor swarm, centralized critic, and swarm shape metadata."""
+        os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
+        config = {
+            "num_developers": self.swarm.num_developers,
+            "max_tasks": self.swarm.max_tasks,
+            "share_dev_params": self.swarm.share_dev_params,
+            "sched_obs_dim": self.swarm.sched_actor.obs_dim,
+            "risk_obs_dim": self.swarm.risk_actor.obs_dim,
+            "dev_obs_dim": self.swarm.get_actor(self.swarm.dev_agent_ids[0]).obs_dim,
+            "pm_obs_dim": self.swarm.pm_actor.obs_dim,
+            "state_dim": self.critic.state_dim,
+        }
         torch.save(
             {
+                "config": config,
                 "swarm_state_dict": self.swarm.state_dict(),
                 "critic_state_dict": self.critic.state_dict(),
                 "actor_opt_state_dict": self.actor_optimizer.state_dict(),
@@ -335,5 +346,81 @@ class MAPPOTrainer:
         if "actor_opt_state_dict" in checkpoint:
             self.actor_optimizer.load_state_dict(checkpoint["actor_opt_state_dict"])
         if "critic_opt_state_dict" in checkpoint:
-            self.critic_optimizer.load_state_dict(checkpoint["critic_opt_state_dict"])
+            self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"] if "critic_optimizer_state_dict" in checkpoint else checkpoint["critic_opt_state_dict"])
         logger.info("Loaded MAPPO checkpoint from %s", filepath)
+
+
+def infer_swarm_config_from_checkpoint(checkpoint: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Extracts or infers MultiAgentActorSwarm and CentralizedCritic dimensions from a
+    saved MAPPO checkpoint dictionary (supporting legacy checkpoints without metadata).
+    """
+    if "config" in checkpoint and isinstance(checkpoint["config"], dict):
+        return dict(checkpoint["config"])
+
+    state_dict = checkpoint.get("swarm_state_dict", checkpoint)
+    risk_out, _ = state_dict["risk_actor.action_head.weight"].shape
+    max_tasks = int(risk_out - 1)
+
+    sched_out, _ = state_dict["sched_actor.action_head.weight"].shape
+    num_developers = max(1, int((sched_out - 1) // max(max_tasks, 1)))
+
+    sched_obs_dim = int(state_dict["sched_actor.encoder.0.weight"].shape[1])
+    risk_obs_dim = int(state_dict["risk_actor.encoder.0.weight"].shape[1])
+    pm_obs_dim = int(state_dict["pm_actor.encoder.0.weight"].shape[1])
+
+    share_dev_params = "shared_dev_actor.encoder.0.weight" in state_dict
+    if share_dev_params:
+        dev_obs_dim = int(state_dict["shared_dev_actor.encoder.0.weight"].shape[1])
+    else:
+        dev_obs_dim = int(state_dict["dev_actors.developer_agent_0.encoder.0.weight"].shape[1])
+
+    state_dim = 8 + 5 * num_developers + 8 * max_tasks + 5 + 1
+    critic_sd = checkpoint.get("critic_state_dict", {})
+    if "input_proj.0.weight" in critic_sd:
+        state_dim = int(critic_sd["input_proj.0.weight"].shape[1])
+
+    return {
+        "num_developers": num_developers,
+        "max_tasks": max_tasks,
+        "share_dev_params": share_dev_params,
+        "sched_obs_dim": sched_obs_dim,
+        "risk_obs_dim": risk_obs_dim,
+        "dev_obs_dim": dev_obs_dim,
+        "pm_obs_dim": pm_obs_dim,
+        "state_dim": state_dim,
+    }
+
+
+def load_swarm_and_critic_from_checkpoint(
+    filepath: str,
+    device: Union[str, torch.device] = "cpu",
+) -> Tuple[MultiAgentActorSwarm, CentralizedCritic, Dict[str, Any]]:
+    """
+    Loads a MultiAgentActorSwarm and CentralizedCritic from a checkpoint file,
+    automatically inferring architectural dimensions if metadata is absent.
+    """
+    dev = torch.device(device)
+    checkpoint = torch.load(filepath, map_location=dev)
+    cfg = infer_swarm_config_from_checkpoint(checkpoint)
+
+    swarm = MultiAgentActorSwarm(
+        sched_obs_dim=cfg["sched_obs_dim"],
+        risk_obs_dim=cfg["risk_obs_dim"],
+        dev_obs_dim=cfg["dev_obs_dim"],
+        pm_obs_dim=cfg["pm_obs_dim"],
+        num_developers=cfg["num_developers"],
+        max_tasks=cfg["max_tasks"],
+        share_dev_params=cfg["share_dev_params"],
+    ).to(dev)
+    swarm.load_state_dict(checkpoint["swarm_state_dict"])
+
+    critic = CentralizedCritic(
+        state_dim=cfg["state_dim"],
+        hidden_dim=256,
+        num_res_blocks=2,
+    ).to(dev)
+    if "critic_state_dict" in checkpoint:
+        critic.load_state_dict(checkpoint["critic_state_dict"], strict=False)
+
+    return swarm, critic, cfg

@@ -33,9 +33,15 @@ class ProjectGraphBuilder:
     Integrates tasks, code modules, AST coupling, git churn, and AON precedence.
     """
 
-    def __init__(self, project_id: str = "project-alpha", feature_dim: int = DEFAULT_FEATURE_DIM) -> None:
+    def __init__(
+        self,
+        project_id: str = "project-alpha",
+        feature_dim: int = DEFAULT_FEATURE_DIM,
+        context_injector: Optional[Any] = None,
+    ) -> None:
         self.project_id = project_id
         self.feature_dim = feature_dim
+        self.context_injector = context_injector
         self.aon_builder = AONGraphBuilder()
         self.ast_analyzer: Optional[CodeASTAnalyzer] = None
         self.git_miner: Optional[GitChurnMiner] = None
@@ -48,6 +54,10 @@ class ProjectGraphBuilder:
         self.node_to_idx: Dict[str, int] = {}
         self.idx_to_node: Dict[int, str] = {}
         self.combined_nx_graph: nx.DiGraph = nx.DiGraph()
+
+    def set_context_injector(self, context_injector: Optional[Any]) -> None:
+        """Attaches a SemanticContextInjector for enriching graph node tensors."""
+        self.context_injector = context_injector
 
     def set_tasks(self, tasks: List[TaskNode]) -> None:
         """Sets project tasks and updates AON builder."""
@@ -269,7 +279,7 @@ class ProjectGraphBuilder:
             edge_index[1, i] = self.node_to_idx[edge.target]
             edge_attr[i, 0] = edge.weight
 
-        return {
+        result: Dict[str, Any] = {
             "x": x,
             "edge_index": edge_index,
             "edge_attr": edge_attr,
@@ -281,6 +291,37 @@ class ProjectGraphBuilder:
             "idx_to_node": dict(self.idx_to_node),
             "makespan": float(self.aon_builder.tasks and max(t.early_finish for t in self.tasks.values()) or 0.0),
         }
+
+        if self.context_injector is not None and num_nodes > 0:
+            sem_dim = int(getattr(self.context_injector, "semantic_dim", 16))
+            semantic_x = np.zeros((num_nodes, sem_dim), dtype=np.float32)
+            x_enriched = np.zeros((num_nodes, self.feature_dim + sem_dim), dtype=np.float32)
+            for node_id, idx in self.node_to_idx.items():
+                if node_id in self.tasks:
+                    task = self.tasks[node_id]
+                    enriched_vec = self.context_injector.enrich_task_node_features(task, x[idx])
+                    x_enriched[idx] = enriched_vec
+                    semantic_x[idx] = enriched_vec[self.feature_dim :]
+                elif node_id in self.modules:
+                    mod = self.modules[node_id]
+                    mod_query = f"{mod.module_id} {mod.language} {' '.join(mod.functions_defined[:10])}"
+                    raw_emb = self.context_injector.vector_store.engine.embed_text(mod_query)
+                    if len(raw_emb) == sem_dim:
+                        mod_sem = raw_emb
+                    elif len(raw_emb) > sem_dim:
+                        folded = np.zeros(sem_dim, dtype=np.float32)
+                        for k, val in enumerate(raw_emb):
+                            folded[k % sem_dim] += val
+                        mod_sem = folded / max(float(np.linalg.norm(folded)), 1e-8)
+                    else:
+                        mod_sem = np.zeros(sem_dim, dtype=np.float32)
+                        mod_sem[: len(raw_emb)] = raw_emb
+                    semantic_x[idx] = mod_sem
+                    x_enriched[idx] = np.concatenate([x[idx], mod_sem]).astype(np.float32)
+            result["semantic_x"] = semantic_x
+            result["x_enriched"] = x_enriched
+
+        return result
 
     def _calculate_structural_risk_index(self) -> float:
         """
