@@ -24,7 +24,7 @@ However, a deep code audit shows **critical disconnects inside the live orchestr
 
 ---
 
-## Upgrade 1: Close the Live CTDE MARL & Semantic Context Loop (Inference + Online Calibration)
+## Upgrade 1: Close the Live CTDE MARL & Semantic Context Loop (Inference + Online Calibration) ✅ COMPLETED
 
 ### Why & Landscape Context
 Modern GNN-MARL dynamic RCPSP systems pair **GATv2/STGAT** structural encoders directly with **constraint-masked PPO actor-critics** and **Schedule Generation Schemes (SGS)** during live execution, rather than leaving the trained policy unused at inference time. Simultaneously, GraphRAG-enabled agents inject semantic task embeddings directly into graph node representations so topology and requirements inform risk prediction together.
@@ -173,7 +173,7 @@ Open-source multi-agent dashboards like **Vibe Kanban** (`BloopAI/vibe-kanban`) 
 
 | Priority | Upgrade | Primary Value Unlocked | Key Dependencies |
 | :---: | :--- | :--- | :--- |
-| **P0** | **Upgrade 1: Close Live MARL + Context Loop** | Makes the trained `MAPPO` & `SemanticContextInjector` actually drive live orchestration decisions. | Existing `checkpoints/mappo_latest.pt`, `policies.py`, `context_injector.py` |
+| **P0** | **Upgrade 1: Close Live MARL + Context Loop** *(Completed)* | Makes the trained `MAPPO` & `SemanticContextInjector` actually drive live orchestration decisions. | Existing `checkpoints/mappo_latest.pt`, `policies.py`, `context_injector.py` |
 | **P0** | **Upgrade 5: Persistent Ledger + Diff Gates + Watchdogs** | Prevents data loss, orphaned worktrees, and unsafe silent merges in real runs. | `coordinator.py`, `api.py`, `web/src/` |
 | **P1** | **Upgrade 2: Multi-Turn Agentic Loop + Docker/MCP** | Enables real code synthesis, test-fix iteration, and safe sandboxed execution. | Upgrade 1 (context injection), `mcp_server.py`, `llm_client.py` |
 | **P1** | **Upgrade 3: Tree-sitter RepoMap + AST Auto-Merge** | Unlocks polyglot codebases (Python + TypeScript) and eliminates false merge conflicts. | `ast_parser.py`, `conflict_resolver.py`, Upgrade 2 |
