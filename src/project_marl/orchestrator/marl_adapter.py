@@ -131,6 +131,7 @@ class CoordinatorObsAdapter:
         total_regressions: int = 0,
         dev_tasks_completed: Optional[Dict[str, int]] = None,
         dev_recent_fails: Optional[Dict[str, float]] = None,
+        task_conflict_risks: Optional[Dict[str, float]] = None,
         allow_noop_when_idle: bool = False,
     ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], np.ndarray, List[str], List[str]]:
         """
@@ -160,9 +161,9 @@ class CoordinatorObsAdapter:
         deadline = max(cpm_makespan * self.deadline_factor, 1.0)
         current_time = float(current_step)
 
-        # Build pairwise coupling intensity from graph edges
+        # Build pairwise coupling intensity from graph edges + live conflict risks
         task_coupling = self._compute_task_coupling_vector(
-            slot_tasks, graph_builder, task_preds
+            slot_tasks, graph_builder, task_preds, task_conflict_risks=task_conflict_risks
         )
 
         # 1. Scheduling Observation
@@ -429,8 +430,10 @@ class CoordinatorObsAdapter:
         slot_tasks: List[str],
         graph_builder: ProjectGraphBuilder,
         task_preds: Dict[str, Any],
+        task_conflict_risks: Optional[Dict[str, float]] = None,
     ) -> np.ndarray:
         coupling = np.zeros(len(slot_tasks), dtype=np.float32)
+        conflict_risks = task_conflict_risks or {}
         for i, tid_i in enumerate(slot_tasks):
             mods_i = set(graph_builder.tasks[tid_i].impacted_modules)
             overlap_score = 0.0
@@ -441,7 +444,8 @@ class CoordinatorObsAdapter:
                 if mods_i.intersection(mods_j):
                     overlap_score += 0.5 * len(mods_i.intersection(mods_j))
             frag = float(task_preds.get(tid_i, {}).get("fragility_score", 0.0))
-            coupling[i] = min((overlap_score + frag) / 5.0, 3.0)
+            live_conflict = float(conflict_risks.get(tid_i, 0.0)) * 2.0
+            coupling[i] = min((overlap_score + frag + live_conflict) / 5.0, 3.0)
         return coupling
 
     def _encode_global_state(
@@ -528,6 +532,7 @@ class CoordinatorObsAdapter:
         total_regressions: int = 0,
         dev_tasks_completed: Optional[Dict[str, int]] = None,
         dev_recent_fails: Optional[Dict[str, float]] = None,
+        task_conflict_risks: Optional[Dict[str, float]] = None,
     ) -> MARLStepDecision:
         """
         Executes a full CTDE MARL inference pass across PM, Risk, Scheduling (iterative SGS),
@@ -553,6 +558,7 @@ class CoordinatorObsAdapter:
             total_regressions=total_regressions,
             dev_tasks_completed=dev_tasks_completed,
             dev_recent_fails=dev_recent_fails,
+            task_conflict_risks=task_conflict_risks,
             allow_noop_when_idle=False,
         )
 

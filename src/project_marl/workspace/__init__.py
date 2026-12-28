@@ -12,6 +12,8 @@ from project_marl.workspace.worktree_manager import GitWorktreeManager, Worktree
 from project_marl.workspace.conflict_resolver import (
     ASTConflictResolver,
     ConflictReport,
+    FileMergeResult,
+    MergeOutcome,
     SymbolModification,
 )
 from project_marl.workspace.mcp_server import MCPServer, ToolResult, create_mcp_http_app

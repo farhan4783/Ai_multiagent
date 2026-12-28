@@ -17,7 +17,11 @@ from project_marl.workspace.mcp_runner import MCPAgentRunner
 from project_marl.workspace.sandbox_backend import SandboxConfig
 from project_marl.workspace.llm_client import LLMClient
 from project_marl.workspace.external_agents import ExternalAgentAdapter, ExternalAgentConfig
-from project_marl.workspace.conflict_resolver import ASTConflictResolver, ConflictReport
+from project_marl.workspace.conflict_resolver import (
+    ASTConflictResolver,
+    ConflictReport,
+    MergeOutcome,
+)
 from project_marl.core.logging import setup_logger
 
 logger = setup_logger("workspace_orchestrator")
@@ -215,6 +219,145 @@ class WorkspaceOrchestrator:
             branch_a_name=ws_a.branch_name,
             branch_b_name=ws_b.branch_name,
         )
+
+    def pre_merge_check(
+        self,
+        agent_id: str,
+        task_id: str,
+        target_branch: Optional[str] = None,
+    ) -> ConflictReport:
+        """
+        Mandatory pre-merge conflict gate checking the target workspace against:
+            1. Concurrent active sibling workspaces.
+            2. Commits landed on target_branch since the workspace branched.
+        Returns the highest-severity ConflictReport found.
+        """
+        ws = self._workspaces.get((agent_id, task_id))
+        if not ws:
+            return ConflictReport(
+                branch_a=f"{agent_id}/{task_id}",
+                branch_b=target_branch or "main",
+                has_file_collision=False,
+                has_symbol_collision=False,
+            )
+
+        reports: List[ConflictReport] = []
+
+        # 1. Check against all active sibling workspaces
+        for (other_agent, other_task), other_ws in self._workspaces.items():
+            if (other_agent, other_task) == (agent_id, task_id):
+                continue
+            reports.append(
+                self.conflict_resolver.analyze_worktrees(
+                    worktree_a_path=ws.worktree_path,
+                    worktree_b_path=other_ws.worktree_path,
+                    branch_a_name=ws.branch_name,
+                    branch_b_name=other_ws.branch_name,
+                )
+            )
+
+        # 2. Check against base branch commits since merge-base
+        if self.worktree_mgr.is_git_repo():
+            target = target_branch or ws.worktree.base_branch
+            merge_base = self.worktree_mgr.get_merge_base(agent_id, task_id, target)
+            if merge_base:
+                ours_changed = set(self.worktree_mgr.get_changed_files_between(merge_base, ws.branch_name))
+                theirs_changed = set(self.worktree_mgr.get_changed_files_between(merge_base, target))
+                overlap = sorted(ours_changed & theirs_changed)
+                if overlap:
+                    base_map = {f: self.worktree_mgr.read_file_at_ref(merge_base, f) for f in overlap}
+                    ours_map = {
+                        f: (Path(ws.worktree_path) / f).read_text(encoding="utf-8", errors="replace")
+                        if (Path(ws.worktree_path) / f).exists() else ""
+                        for f in overlap
+                    }
+                    theirs_map = {f: self.worktree_mgr.read_file_at_ref(target, f) for f in overlap}
+                    reports.append(
+                        self.conflict_resolver.analyze_contents(
+                            base_files=base_map,
+                            ours_files=ours_map,
+                            theirs_files=theirs_map,
+                            branch_a_name=ws.branch_name,
+                            branch_b_name=target,
+                        )
+                    )
+
+        if not reports:
+            return ConflictReport(
+                branch_a=ws.branch_name,
+                branch_b=target_branch or ws.worktree.base_branch,
+                has_file_collision=False,
+                has_symbol_collision=False,
+            )
+
+        # Return worst-case report
+        reports.sort(key=lambda r: (r.conflict_risk_score, len(r.symbol_collisions)), reverse=True)
+        return reports[0]
+
+    def attempt_ast_auto_merge(
+        self,
+        agent_id: str,
+        task_id: str,
+        target_branch: Optional[str] = None,
+        wiki_graph: Optional[Any] = None,
+    ) -> MergeOutcome:
+        """
+        Attempts structural 3-way AST merge against target_branch for overlapping files
+        and commits the reconciled tree into the worktree branch when clean.
+        """
+        ws = self._workspaces.get((agent_id, task_id))
+        if not ws:
+            return MergeOutcome(success=False, recommendation="WORKSPACE_NOT_FOUND")
+
+        if not self.worktree_mgr.is_git_repo():
+            return MergeOutcome(success=True, recommendation="SAFE_TO_MERGE")
+
+        target = target_branch or ws.worktree.base_branch
+        merge_base = self.worktree_mgr.get_merge_base(agent_id, task_id, target)
+        if not merge_base:
+            return MergeOutcome(success=True, recommendation="SAFE_TO_MERGE")
+
+        ours_changed = set(self.worktree_mgr.get_changed_files_between(merge_base, ws.branch_name))
+        theirs_changed = set(self.worktree_mgr.get_changed_files_between(merge_base, target))
+        overlap = sorted(ours_changed & theirs_changed)
+
+        if not overlap:
+            return MergeOutcome(success=True, recommendation="SAFE_TO_MERGE")
+
+        base_map = {f: self.worktree_mgr.read_file_at_ref(merge_base, f) for f in overlap}
+        ours_map = {
+            f: (Path(ws.worktree_path) / f).read_text(encoding="utf-8", errors="replace")
+            if (Path(ws.worktree_path) / f).exists() else ""
+            for f in overlap
+        }
+        theirs_map = {f: self.worktree_mgr.read_file_at_ref(target, f) for f in overlap}
+
+        outcome = self.conflict_resolver.auto_merge_contents(
+            base_files=base_map,
+            ours_files=ours_map,
+            theirs_files=theirs_map,
+            wiki_graph=wiki_graph,
+        )
+
+        if outcome.success:
+            # Write AST-merged files into worktree and merge target branch strategy cleanly
+            for rel_path, content in outcome.merged_files.items():
+                ws.mcp_server.write_file(rel_path, content)
+            # Record merge parent cleanly with -s ours on target_branch if needed, or commit resolved content
+            self.worktree_mgr._run_git(
+                ["merge", "-s", "ours", target, "-m", f"AST auto-merge {target} into {ws.branch_name}"],
+                cwd=Path(ws.worktree_path),
+                check=False,
+            )
+            for rel_path, content in outcome.merged_files.items():
+                ws.mcp_server.write_file(rel_path, content)
+            self.worktree_mgr.commit_in_worktree(
+                agent_id,
+                task_id,
+                f"chore(ast-merge): reconcile {len(outcome.merged_files)} file(s) with {target}",
+            )
+
+        return outcome
 
     def get_workspace(self, agent_id: str, task_id: str) -> Optional[SandboxedWorkspace]:
         return self._workspaces.get((agent_id, task_id))

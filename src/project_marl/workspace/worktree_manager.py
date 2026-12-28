@@ -312,6 +312,40 @@ class GitWorktreeManager:
         # In git merge-tree, conflict markers <<<<<<< indicate collisions
         return "<<<<<<<" not in res.stdout
 
+    def get_merge_base(
+        self,
+        agent_id: str,
+        task_id: str,
+        target_branch: Optional[str] = None,
+    ) -> Optional[str]:
+        """Returns the common ancestor commit SHA between target_branch and worktree branch."""
+        info = self.get_worktree(agent_id, task_id)
+        if not info or not self.is_git_repo():
+            return None
+        target = target_branch or info.base_branch
+        res = self._run_git(["merge-base", target, info.branch_name], check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().splitlines()[-1]
+        return None
+
+    def get_changed_files_between(self, ref_a: str, ref_b: str) -> List[str]:
+        """Returns relative file paths changed between two git refs."""
+        if not self.is_git_repo():
+            return []
+        res = self._run_git(["diff", "--name-only", ref_a, ref_b], check=False)
+        if res.returncode != 0:
+            return []
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+    def read_file_at_ref(self, ref: str, rel_path: str) -> str:
+        """Reads a file's contents at a given git ref, returning '' if absent."""
+        if not self.is_git_repo():
+            return ""
+        res = self._run_git(["show", f"{ref}:{rel_path}"], check=False)
+        if res.returncode == 0:
+            return res.stdout
+        return ""
+
     def merge_worktree_into_base(
         self,
         agent_id: str,

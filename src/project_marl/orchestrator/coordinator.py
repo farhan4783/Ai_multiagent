@@ -38,6 +38,7 @@ from project_marl.core.schemas import (
 )
 from project_marl.graph.builder import ProjectGraphBuilder
 from project_marl.graph.aon_builder import AONGraphBuilder
+from project_marl.graph.repo_map import RepoMapGenerator
 from project_marl.models.stgat import STGATModel
 from project_marl.sim.project_env import ProjectSchedulingEnv, PM_WEIGHT_PRESETS
 from project_marl.agents.policies import MultiAgentActorSwarm
@@ -86,6 +87,7 @@ class OrchestratorConfig:
     sandbox_backend: str = "local"  # "local", "docker", "e2b"
     use_agent_loop: bool = False
     external_agent: Optional[str] = None
+    auto_resolve_ast_conflicts: bool = True
     policy_mode: str = "mappo"  # "mappo" or "heuristic"
     deterministic_policy: bool = True
     semantic_dim: int = 16
@@ -167,6 +169,9 @@ class AutonomousProjectCoordinator:
         self.task_buffers: Dict[str, float] = {}
         self.task_initial_estimates: Dict[str, float] = {}
         self.task_context_notes: Dict[str, str] = {}
+        self.task_conflict_risks: Dict[str, float] = {}
+        self.pending_conflict_reports: Dict[str, Dict[str, Any]] = {}
+        self.repo_map_cache: str = ""
         self.dev_modes: Dict[str, int] = {}
         self.dev_tasks_completed: Dict[str, int] = {}
         self.dev_recent_fails: Dict[str, float] = {}
@@ -332,6 +337,13 @@ class AutonomousProjectCoordinator:
                 logger.warning("Codebase analysis warning: %s", e)
 
         state = self.graph_builder.build_unified_graph()
+        if self.graph_builder.modules:
+            repo_map_gen = RepoMapGenerator(
+                analyzer=self.graph_builder.ast_analyzer,
+                modules=self.graph_builder.modules,
+                edges=self.graph_builder.edges,
+            )
+            self.repo_map_cache = repo_map_gen.generate_repo_map(max_tokens=600)
         self._record_feature_snapshot()
         self.compute_stgat_predictions()
 
@@ -488,10 +500,12 @@ class AutonomousProjectCoordinator:
                 current_step=self.current_step,
                 deterministic=self.config.deterministic_policy,
                 total_conflicts=self.total_conflicts,
+                active_conflicts=len(self.pending_conflict_reports),
                 total_tests_passed=self.total_tests_passed,
                 total_regressions=self.total_regressions,
                 dev_tasks_completed=self.dev_tasks_completed,
                 dev_recent_fails=self.dev_recent_fails,
+                task_conflict_risks=self.task_conflict_risks,
             )
 
             # Apply PM Agent reward arbitration preset
@@ -817,8 +831,20 @@ class AutonomousProjectCoordinator:
         if agent_id in self.dev_modes:
             workspace.runner.execution_mode = self.dev_modes[agent_id]
 
-        # Generate and cache PromptQL shared organizational memory context
-        context_notes = self.context_injector.generate_agent_prompt_context(agent_id, task)
+        # Generate and cache PromptQL shared organizational memory context (+ PageRank RepoMap)
+        focus_repo_map = ""
+        if self.graph_builder.modules:
+            repo_map_gen = RepoMapGenerator(
+                analyzer=self.graph_builder.ast_analyzer,
+                modules=self.graph_builder.modules,
+                edges=self.graph_builder.edges,
+            )
+            focus_repo_map = repo_map_gen.generate_repo_map(
+                focus_modules=task.impacted_modules, max_tokens=450
+            )
+        context_notes = self.context_injector.generate_agent_prompt_context(
+            agent_id, task, repo_map=focus_repo_map or self.repo_map_cache or None
+        )
         self.task_context_notes[task.task_id] = context_notes
 
         # Prepare target paths
@@ -864,10 +890,43 @@ class AutonomousProjectCoordinator:
 
     def _finalize_task_sandbox(self, agent_id: str, task: TaskNode) -> bool:
         """
-        Runs pre-merge conflict analysis, updates wiki graph with interface changes,
-        and cleanly merges the worktree branch into the base repository.
+        Runs mandatory pre-merge AST conflict gate, attempts syntax-aware 3-way
+        auto-merge on non-overlapping edits, escalates true symbol collisions,
+        updates wiki graph with interface changes, and merges clean branches.
         """
-        # 1. Update shared context wiki with module changes
+        # 1. Mandatory pre-merge conflict check across sibling worktrees and base branch
+        pre_report = self.workspace_orchestrator.pre_merge_check(agent_id, task.task_id)
+        self.task_conflict_risks[task.task_id] = pre_report.conflict_risk_score
+
+        should_merge = self.config.auto_merge_on_complete and self.workspace_orchestrator.worktree_mgr.is_git_repo()
+        if should_merge:
+            can_git_merge = self.workspace_orchestrator.worktree_mgr.can_merge_cleanly(agent_id, task.task_id)
+            needs_ast_reconcile = (
+                pre_report.recommendation == "BLOCKING_MERGE_DISPUTE"
+                or (pre_report.has_file_collision and not can_git_merge)
+                or not can_git_merge
+            )
+            if needs_ast_reconcile:
+                if self.config.auto_resolve_ast_conflicts:
+                    outcome = self.workspace_orchestrator.attempt_ast_auto_merge(
+                        agent_id=agent_id,
+                        task_id=task.task_id,
+                        wiki_graph=self.wiki_graph,
+                    )
+                    if outcome.success:
+                        self.emit_telemetry("AST_CONFLICT_AUTO_MERGED", {
+                            "task_id": task.task_id,
+                            "agent_id": agent_id,
+                            "merged_files": list(outcome.merged_files.keys()),
+                        })
+                    else:
+                        return self._block_on_merge_dispute(
+                            agent_id, task, pre_report, outcome.escalation_payload
+                        )
+                else:
+                    return self._block_on_merge_dispute(agent_id, task, pre_report, None)
+
+        # 2. Update shared context wiki with module changes
         for mod_id in task.impacted_modules:
             symbol_name = f"execute_{task.task_id.lower().replace('-', '_')}"
             if mod_id not in self.wiki_graph.nodes:
@@ -878,25 +937,57 @@ class AutonomousProjectCoordinator:
                 agent_id=agent_id,
                 task_id=task.task_id,
             )
-            # Add semantic doc to vector store
             self.vector_store.add_document(
                 doc_id=f"doc_{task.task_id}_{mod_id}",
                 text=f"Task {task.task_id} implemented {symbol_name} in module {mod_id}. {task.description}",
                 metadata={"task_id": task.task_id, "module_id": mod_id},
             )
 
-        # 2. Teardown sandbox with merge if enabled
-        should_merge = self.config.auto_merge_on_complete and self.workspace_orchestrator.worktree_mgr.is_git_repo()
+        # 3. Teardown sandbox with merge if enabled
         try:
-            self.workspace_orchestrator.teardown_workspace(
+            merged = self.workspace_orchestrator.teardown_workspace(
                 agent_id=agent_id,
                 task_id=task.task_id,
                 merge=should_merge,
             )
+            if should_merge and not merged:
+                return self._block_on_merge_dispute(agent_id, task, pre_report, None)
+            self.pending_conflict_reports.pop(task.task_id, None)
             return True
         except Exception as e:
             logger.warning("Error tearing down workspace for %s: %s", task.task_id, e)
             return True
+
+    def _block_on_merge_dispute(
+        self,
+        agent_id: str,
+        task: TaskNode,
+        pre_report: Any,
+        escalation_payload: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Halts merge on a true semantic collision and preserves worktree for HITL/resolver."""
+        self.total_conflicts += 1
+        task.status = ExecutionStatus.BLOCKED
+        report_payload = escalation_payload or {
+            "status": "BLOCKING_MERGE_DISPUTE",
+            "branch_a": pre_report.branch_a,
+            "branch_b": pre_report.branch_b,
+            "overlapping_files": pre_report.overlapping_files,
+            "collisions": pre_report.symbol_collisions,
+            "conflict_risk_score": pre_report.conflict_risk_score,
+        }
+        self.pending_conflict_reports[task.task_id] = report_payload
+        self.active_tasks_dispatched.pop(task.task_id, None)
+        if agent_id in self.agent_states:
+            self.agent_states[agent_id].is_idle = True
+            self.agent_states[agent_id].current_task_id = None
+        self.emit_telemetry("MERGE_CONFLICT_BLOCKED", {
+            "task_id": task.task_id,
+            "agent_id": agent_id,
+            **report_payload,
+        })
+        logger.warning("Blocked merge for %s due to AST symbol collision", task.task_id)
+        return False
 
     def apply_intervention(self, intervention_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -944,6 +1035,26 @@ class AutonomousProjectCoordinator:
             else:
                 result["status"] = "error"
                 result["message"] = f"Task {task_id} not found"
+
+        elif intervention_type == "FORCE_MERGE":
+            task_id = params.get("task_id")
+            task = self.graph_builder.tasks.get(task_id) if task_id else None
+            if task and task.assigned_agent_id:
+                merged = self.workspace_orchestrator.teardown_workspace(
+                    agent_id=task.assigned_agent_id,
+                    task_id=task.task_id,
+                    merge=bool(params.get("merge", True)),
+                )
+                task.status = ExecutionStatus.COMPLETED
+                self.pending_conflict_reports.pop(task.task_id, None)
+                self.agent_states[task.assigned_agent_id].is_idle = True
+                self.agent_states[task.assigned_agent_id].current_task_id = None
+                self.agent_states[task.assigned_agent_id].worktree_path = None
+                self.agent_states[task.assigned_agent_id].allocated_port = None
+                result["message"] = f"Force-resolved {task_id} (merged={merged})"
+            else:
+                result["status"] = "error"
+                result["message"] = f"Task {task_id} or assigned worktree not found"
 
         else:
             result["status"] = "error"
@@ -1013,6 +1124,8 @@ class AutonomousProjectCoordinator:
             "reward_weights": self.active_reward_weights,
             "marl_decisions": self.latest_marl_decisions,
             "experience_buffer": self.experience_buffer.summary(),
+            "task_conflict_risks": dict(self.task_conflict_risks),
+            "pending_conflicts": dict(self.pending_conflict_reports),
             "makespan": state.project_makespan,
             "critical_path": state.critical_path,
             "total_slack": state.total_project_slack,
@@ -1108,6 +1221,8 @@ class AutonomousProjectCoordinator:
         self.active_tasks_dispatched.clear()
         self.task_buffers.clear()
         self.task_context_notes.clear()
+        self.task_conflict_risks.clear()
+        self.pending_conflict_reports.clear()
         self.latest_marl_decisions.clear()
         self.current_step = 0
         self.total_conflicts = 0

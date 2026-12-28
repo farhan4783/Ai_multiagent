@@ -99,10 +99,11 @@ class SemanticContextInjector:
         self,
         agent_id: str,
         task: TaskNode,
+        repo_map: Optional[str] = None,
     ) -> str:
         """
         Assembles fresh, structured context prompt for the developer agent
-        executing inside a sandboxed worktree.
+        executing inside a sandboxed worktree, optionally including a PageRank RepoMap.
         """
         query_text = f"Implementation specification for {task.title} modifying {', '.join(task.impacted_modules)}"
         rag_resp = self.rag_service.query(ContextQuery(
@@ -120,10 +121,14 @@ class SemanticContextInjector:
             "",
             "## Shared Organizational Memory & Architecture Context",
             rag_resp.synthesized_context,
+        ]
+        if repo_map:
+            prompt_lines.extend(["", repo_map])
+        prompt_lines.extend([
             "",
             "## Execution Directives:",
             "1. Adhere strictly to the API contracts and ADR decisions documented above.",
             "2. Execute in your isolated sandboxed worktree with zero branch pollution.",
             "3. If public interfaces are modified, verify backward compatibility for coupled modules.",
-        ]
+        ])
         return "\n".join(prompt_lines)

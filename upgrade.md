@@ -79,7 +79,7 @@ Leading agentic coding platforms (**OpenHands**, **Claude Code**, **Codex CLI**,
 
 ---
 
-## Upgrade 3: Polyglot Tree-sitter RepoMap & Syntax-Aware Auto-Merge (`Mergiraf`-Style + Live Conflict Gate)
+## Upgrade 3: Polyglot Tree-sitter RepoMap & Syntax-Aware Auto-Merge (`Mergiraf`-Style + Live Conflict Gate) ✅ COMPLETED
 
 ### Why & Landscape Context
 Line-based Git merges fail constantly when parallel agents modify different functions, imports, or signatures in the same file. Modern developer tooling solves this with two primitives:
@@ -176,5 +176,5 @@ Open-source multi-agent dashboards like **Vibe Kanban** (`BloopAI/vibe-kanban`) 
 | **P0** | **Upgrade 1: Close Live MARL + Context Loop** *(Completed)* | Makes the trained `MAPPO` & `SemanticContextInjector` actually drive live orchestration decisions. | Existing `checkpoints/mappo_latest.pt`, `policies.py`, `context_injector.py` |
 | **P0** | **Upgrade 5: Persistent Ledger + Diff Gates + Watchdogs** | Prevents data loss, orphaned worktrees, and unsafe silent merges in real runs. | `coordinator.py`, `api.py`, `web/src/` |
 | **P1** | **Upgrade 2: Multi-Turn Agentic Loop + Docker/MCP** *(Completed)* | Enables real code synthesis, test-fix iteration, and safe sandboxed execution. | Upgrade 1 (context injection), `mcp_server.py`, `llm_client.py` |
-| **P1** | **Upgrade 3: Tree-sitter RepoMap + AST Auto-Merge** | Unlocks polyglot codebases (Python + TypeScript) and eliminates false merge conflicts. | `ast_parser.py`, `conflict_resolver.py`, Upgrade 2 |
+| **P1** | **Upgrade 3: Tree-sitter RepoMap + AST Auto-Merge** *(Completed)* | Unlocks polyglot codebases (Python + TypeScript) and eliminates false merge conflicts. | `ast_parser.py`, `conflict_resolver.py`, Upgrade 2 |
 | **P2** | **Upgrade 4: GitHub/Linear + A2A + Real-Repo Benchmarks** | Connects STAG-MARL to real engineering teams, external agent ecosystems, and real-world evals. | Upgrades 1–3 |
