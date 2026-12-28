@@ -52,7 +52,7 @@ In [`src/project_marl/orchestrator/coordinator.py`](src/project_marl/orchestrato
 
 ---
 
-## Upgrade 2: Multi-Turn Agentic Coding Loop & Containerized MCP Execution (Docker/E2B + MCP Streamable HTTP)
+## Upgrade 2: Multi-Turn Agentic Coding Loop & Containerized MCP Execution (Docker/E2B + MCP Streamable HTTP) ✅ COMPLETED
 
 ### Why & Landscape Context
 Leading agentic coding platforms (**OpenHands**, **Claude Code**, **Codex CLI**, **Dagger**, **E2B**) have moved far beyond single-shot file overwrites. They run **iterative tool-calling loops** (`read` → `grep`/`AST query` → targeted `apply_patch` diff → `run_tests` → inspect stack trace → fix) inside **isolated container or microVM sandboxes** connected via standardized **MCP (Model Context Protocol)** transports (`stdio` and `Streamable HTTP`). Additionally, orchestrators like **Vibe Kanban** and **Conductor** solve "worktree cold-start" by automatically hydrating dependencies (`.venv`, `node_modules`, `.env`) inside new worktrees.
@@ -175,6 +175,6 @@ Open-source multi-agent dashboards like **Vibe Kanban** (`BloopAI/vibe-kanban`) 
 | :---: | :--- | :--- | :--- |
 | **P0** | **Upgrade 1: Close Live MARL + Context Loop** *(Completed)* | Makes the trained `MAPPO` & `SemanticContextInjector` actually drive live orchestration decisions. | Existing `checkpoints/mappo_latest.pt`, `policies.py`, `context_injector.py` |
 | **P0** | **Upgrade 5: Persistent Ledger + Diff Gates + Watchdogs** | Prevents data loss, orphaned worktrees, and unsafe silent merges in real runs. | `coordinator.py`, `api.py`, `web/src/` |
-| **P1** | **Upgrade 2: Multi-Turn Agentic Loop + Docker/MCP** | Enables real code synthesis, test-fix iteration, and safe sandboxed execution. | Upgrade 1 (context injection), `mcp_server.py`, `llm_client.py` |
+| **P1** | **Upgrade 2: Multi-Turn Agentic Loop + Docker/MCP** *(Completed)* | Enables real code synthesis, test-fix iteration, and safe sandboxed execution. | Upgrade 1 (context injection), `mcp_server.py`, `llm_client.py` |
 | **P1** | **Upgrade 3: Tree-sitter RepoMap + AST Auto-Merge** | Unlocks polyglot codebases (Python + TypeScript) and eliminates false merge conflicts. | `ast_parser.py`, `conflict_resolver.py`, Upgrade 2 |
 | **P2** | **Upgrade 4: GitHub/Linear + A2A + Real-Repo Benchmarks** | Connects STAG-MARL to real engineering teams, external agent ecosystems, and real-world evals. | Upgrades 1–3 |

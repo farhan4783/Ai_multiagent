@@ -10,10 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 
-from project_marl.workspace.worktree_manager import GitWorktreeManager, WorktreeInfo
+from project_marl.workspace.worktree_manager import GitWorktreeManager, WorktreeInfo, HydrationConfig
 from project_marl.workspace.resource_isolator import ResourceIsolator, WorkspaceResources
 from project_marl.workspace.mcp_server import MCPServer
 from project_marl.workspace.mcp_runner import MCPAgentRunner
+from project_marl.workspace.sandbox_backend import SandboxConfig
+from project_marl.workspace.llm_client import LLMClient
+from project_marl.workspace.external_agents import ExternalAgentAdapter, ExternalAgentConfig
 from project_marl.workspace.conflict_resolver import ASTConflictResolver, ConflictReport
 from project_marl.core.logging import setup_logger
 
@@ -59,8 +62,17 @@ class WorkspaceOrchestrator:
         max_port: int = 25000,
         default_db_type: str = "sqlite",
         postgres_base_url: Optional[str] = None,
+        sandbox_backend: str = "local",
+        sandbox_config: Optional[SandboxConfig] = None,
+        hydration_config: Optional[HydrationConfig] = None,
+        llm_client: Optional[LLMClient] = None,
+        external_agent: Optional[ExternalAgentAdapter] = None,
     ) -> None:
-        self.worktree_mgr = GitWorktreeManager(repo_dir=repo_dir, worktree_root=worktree_root)
+        self.worktree_mgr = GitWorktreeManager(
+            repo_dir=repo_dir,
+            worktree_root=worktree_root,
+            hydration_config=hydration_config,
+        )
         self.resource_isolator = ResourceIsolator(
             base_port=base_port,
             max_port=max_port,
@@ -68,6 +80,9 @@ class WorkspaceOrchestrator:
             postgres_base_url=postgres_base_url,
         )
         self.conflict_resolver = ASTConflictResolver(repo_dir=repo_dir)
+        self.sandbox_config = sandbox_config or SandboxConfig(backend=sandbox_backend)
+        self.llm_client = llm_client
+        self.external_agent = external_agent
 
         # Key: (agent_id, task_id) -> SandboxedWorkspace
         self._workspaces: Dict[Tuple[str, str], SandboxedWorkspace] = {}
@@ -102,15 +117,30 @@ class WorkspaceOrchestrator:
             init_sql=init_sql,
         )
 
-        # 3. Initialize Sandboxed MCP Server and Runner
+        # 3. Initialize Sandboxed MCP Server and Runner with isolated env vars
+        env_vars = dict(self.sandbox_config.env_vars)
+        env_vars.update(resources.to_env_dict())
+        per_ws_sandbox = SandboxConfig(
+            backend=self.sandbox_config.backend,
+            docker_image=self.sandbox_config.docker_image,
+            memory_limit=self.sandbox_config.memory_limit,
+            cpu_limit=self.sandbox_config.cpu_limit,
+            network_mode=self.sandbox_config.network_mode,
+            read_only_root=self.sandbox_config.read_only_root,
+            timeout_seconds=self.sandbox_config.timeout_seconds,
+            env_vars=env_vars,
+        )
         mcp_server = MCPServer(
             worktree_path=worktree_info.worktree_path,
             agent_id=agent_id,
             task_id=task_id,
+            sandbox_config=per_ws_sandbox,
         )
         runner = MCPAgentRunner(
             mcp_server=mcp_server,
             execution_mode=execution_mode,
+            llm_client=self.llm_client,
+            external_agent=self.external_agent,
         )
 
         workspace = SandboxedWorkspace(

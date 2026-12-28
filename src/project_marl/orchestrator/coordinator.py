@@ -57,6 +57,7 @@ from project_marl.orchestrator.calibration import (
 )
 from project_marl.workspace.orchestrator import WorkspaceOrchestrator, SandboxedWorkspace
 from project_marl.workspace.llm_client import LLMClient
+from project_marl.workspace.external_agents import ExternalAgentAdapter, ExternalAgentConfig
 from project_marl.memory.vector_store import VectorStore
 from project_marl.memory.wiki_graph import WikiGraph, InterfaceDriftEvent
 from project_marl.memory.rag_service import RAGService, ContextQuery
@@ -82,6 +83,9 @@ class OrchestratorConfig:
     max_port: int = 30000
     default_db_type: str = "sqlite"
     auto_merge_on_complete: bool = True
+    sandbox_backend: str = "local"  # "local", "docker", "e2b"
+    use_agent_loop: bool = False
+    external_agent: Optional[str] = None
     policy_mode: str = "mappo"  # "mappo" or "heuristic"
     deterministic_policy: bool = True
     semantic_dim: int = 16
@@ -116,12 +120,21 @@ class AutonomousProjectCoordinator:
         self.env: Optional[ProjectSchedulingEnv] = None
 
         # 4. Physical Sandboxed Workspace Orchestrator
+        self.llm_client = LLMClient()
+        ext_adapter = (
+            ExternalAgentAdapter(ExternalAgentConfig(agent_name=self.config.external_agent))
+            if self.config.external_agent
+            else None
+        )
         self.workspace_orchestrator = WorkspaceOrchestrator(
             repo_dir=str(self.repo_dir),
             worktree_root=self.config.worktree_root,
             base_port=self.config.base_port,
             max_port=self.config.max_port,
             default_db_type=self.config.default_db_type,
+            sandbox_backend=self.config.sandbox_backend,
+            llm_client=self.llm_client,
+            external_agent=ext_adapter,
         )
 
         # 5. Shared Context Wiki & RAG Memory
@@ -163,7 +176,6 @@ class AutonomousProjectCoordinator:
         self.total_conflicts: int = 0
         self.total_tests_passed: int = 0
         self.total_regressions: int = 0
-        self.llm_client = LLMClient()
 
         self._initialize_agent_states()
         self._load_models_if_available()
@@ -809,10 +821,27 @@ class AutonomousProjectCoordinator:
         context_notes = self.context_injector.generate_agent_prompt_context(agent_id, task)
         self.task_context_notes[task.task_id] = context_notes
 
-        # Prepare modifications for impacted modules
+        # Prepare target paths
+        target_files = [
+            mod_id if mod_id.endswith(".py") else f"{mod_id}.py"
+            for mod_id in task.impacted_modules
+        ]
+
+        if self.config.use_agent_loop and target_files:
+            exec_res = workspace.runner.run_agent_loop(
+                task_title=task.title,
+                task_description=task.description,
+                target_files=target_files,
+                test_path=None,
+                llm_client=self.llm_client,
+                context_notes=context_notes,
+                commit_message=f"feat({task.task_id}): {task.title} by {agent_id}",
+            )
+            return bool(exec_res.success and exec_res.tests_passed)
+
+        # Direct synthesis path
         mod_files = {}
-        for mod_id in task.impacted_modules:
-            target_path = mod_id if mod_id.endswith(".py") else f"{mod_id}.py"
+        for target_path in target_files:
             read_res = workspace.mcp_server.read_file(target_path)
             existing_code = read_res.content if not read_res.is_error else ""
 

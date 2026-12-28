@@ -19,6 +19,15 @@ logger = setup_logger("worktree_manager")
 
 
 @dataclass
+class HydrationConfig:
+    """Controls automatic dependency/env hydration for freshly provisioned Git worktrees."""
+    enabled: bool = True
+    copy_files: Tuple[str, ...] = (".env", ".env.local")
+    symlink_dirs: Tuple[str, ...] = (".venv", "venv", "node_modules", "web/node_modules")
+    copy_dir_fallback: bool = True
+
+
+@dataclass
 class WorktreeInfo:
     """Metadata describing an active sandboxed Git worktree."""
     agent_id: str
@@ -27,6 +36,7 @@ class WorktreeInfo:
     worktree_path: str
     base_branch: str
     created_at: float = field(default_factory=time.time)
+    hydrated_paths: List[str] = field(default_factory=list)
 
     def exists(self) -> bool:
         return os.path.exists(self.worktree_path)
@@ -42,6 +52,7 @@ class GitWorktreeManager:
         self,
         repo_dir: Optional[str] = None,
         worktree_root: Optional[str] = None,
+        hydration_config: Optional[HydrationConfig] = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve() if repo_dir else Path.cwd().resolve()
         self.worktree_root = (
@@ -49,6 +60,7 @@ class GitWorktreeManager:
             if worktree_root
             else self.repo_dir / ".worktrees"
         )
+        self.hydration_config = hydration_config or HydrationConfig()
         self.worktree_root.mkdir(parents=True, exist_ok=True)
         # Key: (agent_id, task_id) -> WorktreeInfo
         self._worktrees: Dict[Tuple[str, str], WorktreeInfo] = {}
@@ -108,12 +120,14 @@ class GitWorktreeManager:
 
         if not self.is_git_repo():
             wt_dir.mkdir(parents=True, exist_ok=True)
+            hydrated = self.hydrate_worktree(wt_dir) if self.hydration_config.enabled else []
             info = WorktreeInfo(
                 agent_id=agent_id,
                 task_id=task_id,
                 branch_name=branch_name,
                 worktree_path=str(wt_dir),
                 base_branch=base_branch or "main",
+                hydrated_paths=hydrated,
             )
             self._worktrees[key] = info
             return info
@@ -137,16 +151,68 @@ class GitWorktreeManager:
             base,
         ])
 
+        hydrated = self.hydrate_worktree(wt_dir) if self.hydration_config.enabled else []
         info = WorktreeInfo(
             agent_id=agent_id,
             task_id=task_id,
             branch_name=branch_name,
             worktree_path=str(wt_dir),
             base_branch=base,
+            hydrated_paths=hydrated,
         )
         self._worktrees[key] = info
         logger.info("Created Git worktree at %s on branch %s", wt_dir, branch_name)
         return info
+
+    def hydrate_worktree(self, worktree_path: Path) -> List[str]:
+        """
+        Hydrates an isolated worktree with untracked local essentials (.env files and
+        heavy dependency directories such as .venv / node_modules via symlinks or junctions).
+        """
+        hydrated: List[str] = []
+        wt_root = Path(worktree_path).resolve()
+
+        # 1. Copy untracked env config files
+        for rel_file in self.hydration_config.copy_files:
+            src_file = self.repo_dir / rel_file
+            dst_file = wt_root / rel_file
+            if src_file.is_file() and not dst_file.exists():
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(src_file), str(dst_file))
+                hydrated.append(rel_file)
+
+        # 2. Link dependency directories without duplicating GBs of packages
+        for rel_dir in self.hydration_config.symlink_dirs:
+            src_dir = self.repo_dir / rel_dir
+            dst_dir = wt_root / rel_dir
+            if src_dir.is_dir() and not dst_dir.exists():
+                dst_dir.parent.mkdir(parents=True, exist_ok=True)
+                linked = False
+                try:
+                    os.symlink(str(src_dir), str(dst_dir), target_is_directory=True)
+                    linked = True
+                except OSError:
+                    # Windows fallback: directory junction does not require SeCreateSymbolicLinkPrivilege
+                    if os.name == "nt":
+                        res = subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(dst_dir), str(src_dir)],
+                            capture_output=True,
+                            text=True,
+                            stdin=subprocess.DEVNULL,
+                        )
+                        linked = res.returncode == 0
+                if not linked and self.hydration_config.copy_dir_fallback:
+                    try:
+                        shutil.copytree(str(src_dir), str(dst_dir), symlinks=True)
+                        linked = True
+                    except OSError:
+                        linked = False
+                if linked:
+                    hydrated.append(rel_dir)
+
+        if hydrated:
+            logger.debug("Hydrated worktree %s with: %s", wt_root, hydrated)
+        return hydrated
 
     def remove_worktree(
         self,
@@ -167,8 +233,18 @@ class GitWorktreeManager:
         # Remove via git
         self._run_git(["worktree", "remove", "--force", str(wt_path)], check=False)
 
-        # Ensure directory is purged on disk
+        # Ensure directory is purged on disk (unlinking hydrated junctions/symlinks safely first)
         if wt_path.exists():
+            for rel_dir in info.hydrated_paths:
+                hydrated_target = wt_path / rel_dir
+                if hydrated_target.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(str(hydrated_target))):
+                    try:
+                        os.rmdir(str(hydrated_target))
+                    except OSError:
+                        try:
+                            os.unlink(str(hydrated_target))
+                        except OSError:
+                            pass
             self._force_remove_directory(wt_path)
 
         # Prune git internal worktree references
