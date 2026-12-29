@@ -109,7 +109,7 @@ Line-based Git merges fail constantly when parallel agents modify different func
 
 ---
 
-## Upgrade 4: Bidirectional GitHub / Linear Integration, Google `A2A` Protocol & Real-Repo Benchmark Suite
+## Upgrade 4: Bidirectional GitHub / Linear Integration, Google `A2A` Protocol & Real-Repo Benchmark Suite ✅ COMPLETED
 
 ### Why & Landscape Context
 In 2025–2026 production AI engineering stacks, orchestrators do not invent their own isolated task lists:
@@ -177,4 +177,4 @@ Open-source multi-agent dashboards like **Vibe Kanban** (`BloopAI/vibe-kanban`) 
 | **P0** | **Upgrade 5: Persistent Ledger + Diff Gates + Watchdogs** | Prevents data loss, orphaned worktrees, and unsafe silent merges in real runs. | `coordinator.py`, `api.py`, `web/src/` |
 | **P1** | **Upgrade 2: Multi-Turn Agentic Loop + Docker/MCP** *(Completed)* | Enables real code synthesis, test-fix iteration, and safe sandboxed execution. | Upgrade 1 (context injection), `mcp_server.py`, `llm_client.py` |
 | **P1** | **Upgrade 3: Tree-sitter RepoMap + AST Auto-Merge** *(Completed)* | Unlocks polyglot codebases (Python + TypeScript) and eliminates false merge conflicts. | `ast_parser.py`, `conflict_resolver.py`, Upgrade 2 |
-| **P2** | **Upgrade 4: GitHub/Linear + A2A + Real-Repo Benchmarks** | Connects STAG-MARL to real engineering teams, external agent ecosystems, and real-world evals. | Upgrades 1–3 |
+| **P2** | **Upgrade 4: GitHub/Linear + A2A + Real-Repo Benchmarks** *(Completed)* | Connects STAG-MARL to real engineering teams, external agent ecosystems, and real-world evals. | Upgrades 1–3 |

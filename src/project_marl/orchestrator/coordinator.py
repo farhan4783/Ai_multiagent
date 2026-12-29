@@ -59,10 +59,11 @@ from project_marl.orchestrator.calibration import (
 from project_marl.workspace.orchestrator import WorkspaceOrchestrator, SandboxedWorkspace
 from project_marl.workspace.llm_client import LLMClient
 from project_marl.workspace.external_agents import ExternalAgentAdapter, ExternalAgentConfig
-from project_marl.memory.vector_store import VectorStore
+from project_marl.memory.vector_store import VectorStore, EmbeddingEngine
 from project_marl.memory.wiki_graph import WikiGraph, InterfaceDriftEvent
 from project_marl.memory.rag_service import RAGService, ContextQuery
 from project_marl.memory.context_injector import SemanticContextInjector
+from project_marl.integrations.issue_sync import IssueRecord, IssueGraphImporter
 from project_marl.core.logging import setup_logger
 
 logger = setup_logger("orchestrator_coordinator")
@@ -140,7 +141,9 @@ class AutonomousProjectCoordinator:
         )
 
         # 5. Shared Context Wiki & RAG Memory
-        self.vector_store = VectorStore(dim=64)
+        self.vector_store = VectorStore(
+            embedding_engine=EmbeddingEngine.create_best_available(dim=64)
+        )
         self.wiki_graph = WikiGraph()
         self.rag_service = RAGService(self.vector_store, self.wiki_graph)
         self.context_injector = SemanticContextInjector(
@@ -355,6 +358,58 @@ class AutonomousProjectCoordinator:
             "critical_path": state.critical_path,
         })
         return state
+
+    def ingest_external_issues(
+        self,
+        issues: List[IssueRecord],
+        analyze_code: bool = False,
+    ) -> ProjectGraphState:
+        """Converts GitHub/Linear IssueRecords into AON TaskNodes and ingests into the project graph."""
+        importer = IssueGraphImporter(
+            wiki_graph=self.wiki_graph,
+            rag_service=self.rag_service,
+            known_modules=list(self.graph_builder.modules.keys()),
+        )
+        tasks = importer.import_issues(issues)
+        state = self.ingest_project(tasks=tasks, analyze_code=analyze_code)
+        self.emit_telemetry("EXTERNAL_ISSUES_INGESTED", {
+            "count": len(tasks),
+            "task_ids": [t.task_id for t in tasks],
+        })
+        return state
+
+    def record_pr_ci_outcome(
+        self,
+        task_id: str,
+        pr_number: int,
+        ci_status: str,
+        summary: str = "",
+        module_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Records PR merge & CI status in bitemporal WikiGraph and VectorStore memory."""
+        task = self.graph_builder.tasks.get(task_id)
+        mods = module_ids if module_ids is not None else (task.impacted_modules if task else [])
+        pr_node = self.wiki_graph.record_pr_outcome(
+            task_id=task_id,
+            module_ids=mods,
+            pr_number=pr_number,
+            ci_status=ci_status,
+            summary=summary or f"PR #{pr_number} CI={ci_status}",
+        )
+        self.vector_store.add_document(
+            doc_id=f"pr_{pr_number}_{task_id}",
+            text=f"PR #{pr_number} for {task_id} finished with CI status {ci_status}. {summary}",
+            metadata={"task_id": task_id, "pr_number": pr_number, "ci_status": ci_status},
+        )
+        payload = {
+            "pr_node_id": pr_node.node_id,
+            "task_id": task_id,
+            "pr_number": pr_number,
+            "ci_status": ci_status,
+            "module_ids": mods,
+        }
+        self.emit_telemetry("PR_CI_RECORDED", payload)
+        return payload
 
     def _record_feature_snapshot(self) -> None:
         """Records current node feature tensor snapshot for temporal modeling."""

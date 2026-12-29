@@ -15,16 +15,22 @@ import asyncio
 import json
 import time
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query, Body
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query, Body, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from project_marl.orchestrator.coordinator import (
     AutonomousProjectCoordinator,
     OrchestratorConfig,
 )
+from project_marl.orchestrator.a2a import (
+    A2ATaskManager,
+    A2ATaskSubmission,
+    build_agent_card,
+)
+from project_marl.integrations.issue_sync import GitHubAdapter, LinearAdapter
 from project_marl.core.schemas import TaskNode
 from project_marl.memory.rag_service import ContextQuery
 from project_marl.core.logging import setup_logger
@@ -43,6 +49,21 @@ class QueryRequest(BaseModel):
     query_text: str = Field(description="Natural language technical query")
     top_k: int = Field(default=3, ge=1, le=10)
     target_module: Optional[str] = None
+
+
+class IssueImportRequest(BaseModel):
+    """Payload for importing raw GitHub or Linear issue payloads into the coordinator."""
+    source: str = Field(default="github", description="github or linear")
+    issues: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class PRWebhookRequest(BaseModel):
+    """Payload for recording PR & CI check-run outcomes into bitemporal WikiGraph."""
+    task_id: str
+    pr_number: int
+    ci_status: str = Field(default="success", description="success, failure, or pending")
+    summary: str = ""
+    module_ids: Optional[List[str]] = None
 
 
 class TelemetryConnectionManager:
@@ -92,6 +113,7 @@ def create_app(coordinator: Optional[AutonomousProjectCoordinator] = None) -> Fa
     # Instantiate or assign coordinator
     coord = coordinator or AutonomousProjectCoordinator()
     manager = TelemetryConnectionManager()
+    a2a_manager = A2ATaskManager(coord)
 
     # Wire coordinator callbacks to WebSocket broadcast
     # Use loop-safe callback scheduling
@@ -219,6 +241,71 @@ def create_app(coordinator: Optional[AutonomousProjectCoordinator] = None) -> Fa
     ) -> Dict[str, Any]:
         """Runs incremental sim-to-real calibration on STGAT and MAPPO from live telemetry."""
         return coord.calibrate_from_experience(stgat_epochs=stgat_epochs, ppo_epochs=ppo_epochs)
+
+    # -------------------------------------------------------------
+    # GitHub / Linear Integration Endpoints
+    # -------------------------------------------------------------
+
+    @app.post("/api/integrations/issues/import")
+    def import_external_issues(req: IssueImportRequest) -> Dict[str, Any]:
+        """Imports GitHub or Linear issue payloads into the AON graph and coordinator."""
+        if req.source == "linear":
+            records = LinearAdapter().parse_linear_payload(req.issues)
+        else:
+            records = GitHubAdapter().parse_issues_payload(req.issues)
+        state = coord.ingest_external_issues(records)
+        return {
+            "status": "imported",
+            "source": req.source,
+            "tasks_imported": len(state.tasks),
+            "makespan": state.project_makespan,
+            "critical_path": state.critical_path,
+        }
+
+    @app.post("/api/integrations/pr/webhook")
+    def record_pr_webhook(req: PRWebhookRequest) -> Dict[str, Any]:
+        """Records PR merge & CI outcomes into bitemporal WikiGraph and VectorStore."""
+        return coord.record_pr_ci_outcome(
+            task_id=req.task_id,
+            pr_number=req.pr_number,
+            ci_status=req.ci_status,
+            summary=req.summary,
+            module_ids=req.module_ids,
+        )
+
+    # -------------------------------------------------------------
+    # Google A2A (Agent2Agent) Protocol Endpoints
+    # -------------------------------------------------------------
+
+    @app.get("/.well-known/agent.json")
+    def get_a2a_agent_card(request: Request) -> Dict[str, Any]:
+        """Serves the A2A Agent Card for external agent discovery."""
+        base_url = str(request.base_url).rstrip("/")
+        return build_agent_card(base_url=base_url, project_id=coord.config.project_id)
+
+    @app.post("/a2a/tasks")
+    def submit_a2a_task(req: A2ATaskSubmission, request: Request):
+        """Accepts a delegated A2A task and optionally streams SSE status/artifact events."""
+        record = a2a_manager.execute_submission(req)
+        accept = request.headers.get("accept", "")
+        if req.stream or "text/event-stream" in accept:
+            events = A2ATaskManager.format_sse_events(record)
+
+            async def event_stream():
+                for ev in events:
+                    yield ev
+
+            return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+        return record.to_dict()
+
+    @app.get("/a2a/tasks/{a2a_task_id}")
+    def get_a2a_task(a2a_task_id: str) -> Dict[str, Any]:
+        """Retrieves status and artifacts for an A2A task."""
+        record = a2a_manager.get_task(a2a_task_id)
+        if not record:
+            raise HTTPException(status_code=404, detail=f"A2A task '{a2a_task_id}' not found")
+        return record.to_dict()
 
     # -------------------------------------------------------------
     # WebSocket Streaming Endpoint

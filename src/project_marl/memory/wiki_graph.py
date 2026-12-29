@@ -64,14 +64,15 @@ class InterfaceDriftEvent:
 
 class WikiGraph:
     """
-    Self-Updating Organizational Wiki Graph connecting code modules, APIs,
-    architectural requirements, and project tasks into a navigable semantic network.
+    Bitemporal Self-Updating Organizational Wiki Graph connecting code modules, APIs,
+    architectural requirements, PR/CI outcomes, and project tasks into a navigable semantic network.
     """
 
     def __init__(self) -> None:
         self.graph = nx.DiGraph()
         self.nodes: Dict[str, WikiNode] = {}
         self.interface_history: List[InterfaceDriftEvent] = []
+        self.pr_history: List[Dict[str, Any]] = []
 
     def add_node(self, node: WikiNode) -> None:
         """Adds or updates a node in the graph."""
@@ -90,21 +91,166 @@ class WikiGraph:
         relation: str,
         weight: float = 1.0,
         metadata: Optional[Dict[str, Any]] = None,
+        valid_from: Optional[float] = None,
+        invalid_at: Optional[float] = None,
+        pr_number: Optional[int] = None,
+        ci_status: Optional[str] = None,
+        reason: str = "",
     ) -> None:
         """
-        Adds a directed relation between two entities in the wiki graph.
-        Relations: 'implements', 'depends_on', 'calls', 'documented_in', 'alters_interface', 'modifies'
+        Adds a bitemporal directed relation between two entities in the wiki graph.
+        Relations: 'implements', 'depends_on', 'calls', 'documented_in',
+                   'alters_interface', 'modifies', 'delivers_pr', 'supersedes'
         """
         if source_id not in self.nodes or target_id not in self.nodes:
             raise KeyError(f"Both nodes must exist before linking: {source_id} -> {target_id}")
 
+        edge_valid_from = valid_from if valid_from is not None else time.time()
         self.graph.add_edge(
             source_id,
             target_id,
             relation=relation,
             weight=weight,
             metadata=metadata or {},
+            valid_from=edge_valid_from,
+            invalid_at=invalid_at,
+            pr_number=pr_number,
+            ci_status=ci_status,
+            reason=reason,
         )
+
+    def invalidate_edge(
+        self,
+        source_id: str,
+        target_id: str,
+        invalid_at: Optional[float] = None,
+        reason: str = "",
+    ) -> bool:
+        """Marks an existing bitemporal edge as invalidated at timestamp `invalid_at`."""
+        if not self.graph.has_edge(source_id, target_id):
+            return False
+        data = self.graph.get_edge_data(source_id, target_id)
+        data["invalid_at"] = invalid_at if invalid_at is not None else time.time()
+        if reason:
+            data["reason"] = reason
+        return True
+
+    def record_pr_outcome(
+        self,
+        task_id: str,
+        module_ids: List[str],
+        pr_number: int,
+        ci_status: str,
+        summary: str = "",
+        timestamp: Optional[float] = None,
+    ) -> WikiNode:
+        """
+        Records a PR/CI outcome as a bitemporal event in WikiGraph, invalidating
+        superseded prior PR links on the same task/modules and annotating CI status.
+        """
+        ts = timestamp if timestamp is not None else time.time()
+        pr_node_id = f"PR-{pr_number}"
+        pr_node = WikiNode(
+            node_id=pr_node_id,
+            node_type="pr_event",
+            title=f"PR #{pr_number} ({ci_status})",
+            description=summary,
+            content=summary,
+            metadata={"pr_number": pr_number, "ci_status": ci_status, "task_id": task_id},
+            created_at=ts,
+            updated_at=ts,
+        )
+        self.add_node(pr_node)
+
+        if task_id in self.nodes:
+            self.add_edge(
+                task_id,
+                pr_node_id,
+                relation="delivers_pr",
+                valid_from=ts,
+                pr_number=pr_number,
+                ci_status=ci_status,
+                reason=summary,
+            )
+
+        for mod_id in module_ids:
+            if mod_id not in self.nodes:
+                self.add_module(mod_id, name=mod_id.split("/")[-1], path=mod_id)
+            # Invalidate earlier PR edges targeting this module
+            for u, v, edata in list(self.graph.in_edges(mod_id, data=True)):
+                if edata.get("relation") == "delivers_pr" and edata.get("invalid_at") is None and u != pr_node_id:
+                    edata["invalid_at"] = ts
+                    edata["reason"] = f"Superseded by PR #{pr_number}"
+            self.add_edge(
+                pr_node_id,
+                mod_id,
+                relation="delivers_pr",
+                valid_from=ts,
+                pr_number=pr_number,
+                ci_status=ci_status,
+                reason=summary,
+            )
+
+        self.pr_history.append({
+            "pr_number": pr_number,
+            "task_id": task_id,
+            "module_ids": list(module_ids),
+            "ci_status": ci_status,
+            "summary": summary,
+            "timestamp": ts,
+        })
+        return pr_node
+
+    def get_active_edges(self, as_of: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Returns edges valid at timestamp `as_of` (defaults to currently active edges)."""
+        ref_t = as_of if as_of is not None else time.time()
+        active: List[Dict[str, Any]] = []
+        for u, v, data in self.graph.edges(data=True):
+            vf = data.get("valid_from")
+            ia = data.get("invalid_at")
+            if vf is not None and vf > ref_t:
+                continue
+            if ia is not None and ia <= ref_t:
+                continue
+            active.append({"source": u, "target": v, **data})
+        return active
+
+    def query_subgraph_at_time(self, node_ids: List[str], as_of: Optional[float] = None) -> Dict[str, Any]:
+        """Queries connected WikiGraph context filtered to edges active at timestamp `as_of`."""
+        active_edges = self.get_active_edges(as_of=as_of)
+        target_set = set(node_ids)
+        related_ids = set(node_ids)
+        for ed in active_edges:
+            if ed["source"] in target_set:
+                related_ids.add(ed["target"])
+            if ed["target"] in target_set:
+                related_ids.add(ed["source"])
+
+        pr_events = []
+        adrs = []
+        apis = []
+        modules = []
+        for nid in related_ids:
+            node = self.nodes.get(nid)
+            if not node:
+                continue
+            if node.node_type == "pr_event":
+                pr_events.append({"id": node.node_id, "title": node.title, "meta": node.metadata})
+            elif node.node_type == "adr":
+                adrs.append({"id": node.node_id, "title": node.title, "decision": node.description})
+            elif node.node_type == "api":
+                apis.append({"id": node.node_id, "signature": node.title, "doc": node.description})
+            elif node.node_type == "module":
+                modules.append({"id": node.node_id, "name": node.title, "exports": node.metadata.get("exported_symbols", [])})
+
+        return {
+            "as_of": as_of,
+            "pr_events": pr_events,
+            "adrs": adrs,
+            "apis": apis,
+            "modules": modules,
+            "active_edges_count": len([e for e in active_edges if e["source"] in related_ids or e["target"] in related_ids]),
+        }
 
     def get_node(self, node_id: str) -> Optional[WikiNode]:
         return self.nodes.get(node_id)
@@ -372,7 +518,7 @@ class WikiGraph:
         }
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serializes wiki graph state."""
+        """Serializes bitemporal wiki graph state."""
         return {
             "nodes": [n.to_dict() for n in self.nodes.values()],
             "edges": [
@@ -382,6 +528,11 @@ class WikiGraph:
                     "relation": data.get("relation", ""),
                     "weight": data.get("weight", 1.0),
                     "metadata": data.get("metadata", {}),
+                    "valid_from": data.get("valid_from"),
+                    "invalid_at": data.get("invalid_at"),
+                    "pr_number": data.get("pr_number"),
+                    "ci_status": data.get("ci_status"),
+                    "reason": data.get("reason", ""),
                 }
                 for u, v, data in self.graph.edges(data=True)
             ],
@@ -397,11 +548,12 @@ class WikiGraph:
                 }
                 for e in self.interface_history
             ],
+            "pr_history": list(self.pr_history),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "WikiGraph":
-        """Deserializes wiki graph state."""
+        """Deserializes bitemporal wiki graph state."""
         wiki = cls()
         for nd in data.get("nodes", []):
             wiki.add_node(WikiNode.from_dict(nd))
@@ -412,5 +564,11 @@ class WikiGraph:
                 relation=ed["relation"],
                 weight=ed.get("weight", 1.0),
                 metadata=ed.get("metadata", {}),
+                valid_from=ed.get("valid_from"),
+                invalid_at=ed.get("invalid_at"),
+                pr_number=ed.get("pr_number"),
+                ci_status=ed.get("ci_status"),
+                reason=ed.get("reason", ""),
             )
+        wiki.pr_history = list(data.get("pr_history", []))
         return wiki

@@ -48,29 +48,59 @@ class VectorDocument:
 
 class EmbeddingEngine:
     """
-    Embedding Engine with deterministic semantic projection and optional SentenceTransformers.
-    Guarantees sub-millisecond execution and 100% offline reliability without remote API dependencies.
+    Embedding Engine with local neural SentenceTransformers (`BAAI/bge-small-en-v1.5`)
+    and deterministic semantic projection fallback for offline reliability.
     """
+
+    DEFAULT_NEURAL_MODEL = "BAAI/bge-small-en-v1.5"
+    _unavailable_models: set[str] = set()
 
     def __init__(
         self,
         dim: int = 128,
-        use_sentence_transformers: bool = False,
-        model_name: str = "all-MiniLM-L6-v2",
+        use_sentence_transformers: Union[bool, str] = False,
+        model_name: str = DEFAULT_NEURAL_MODEL,
+        local_files_only: bool = True,
     ) -> None:
         self.dim = dim
-        self.use_sentence_transformers = use_sentence_transformers
+        self.model_name = model_name
+        self.use_sentence_transformers = bool(use_sentence_transformers)
         self._st_model = None
 
-        if use_sentence_transformers:
+        should_try_neural = (
+            (use_sentence_transformers is True or str(use_sentence_transformers).lower() == "auto")
+            and model_name not in self._unavailable_models
+        )
+        if should_try_neural:
             try:
                 from sentence_transformers import SentenceTransformer
-                self._st_model = SentenceTransformer(model_name)
-                self.dim = self._st_model.get_sentence_embedding_dimension()
+                try:
+                    self._st_model = SentenceTransformer(model_name, local_files_only=local_files_only)
+                except TypeError:
+                    self._st_model = SentenceTransformer(model_name)
+                self.dim = int(self._st_model.get_sentence_embedding_dimension())
+                self.use_sentence_transformers = True
                 logger.info("Loaded SentenceTransformer model: %s (dim=%d)", model_name, self.dim)
             except Exception as e:
-                logger.warning("Could not initialize SentenceTransformer (%s). Falling back to semantic projection.", e)
+                if local_files_only:
+                    self._unavailable_models.add(model_name)
+                logger.debug("SentenceTransformer unavailable (%s). Using deterministic semantic projection.", e)
                 self.use_sentence_transformers = False
+
+    @classmethod
+    def create_best_available(
+        cls,
+        dim: int = 128,
+        model_name: str = DEFAULT_NEURAL_MODEL,
+    ) -> "EmbeddingEngine":
+        """Uses locally cached SentenceTransformer when present, else deterministic semantic projection."""
+        return cls(dim=dim, use_sentence_transformers="auto", model_name=model_name, local_files_only=True)
+
+    @property
+    def backend_name(self) -> str:
+        if self._st_model is not None:
+            return f"sentence_transformer:{self.model_name}"
+        return "semantic_hash_projection"
 
     def embed_text(self, text: str) -> np.ndarray:
         """Embeds a single string into a normalized 1D vector."""

@@ -11,6 +11,12 @@ from project_marl.orchestrator.calibration import (
     OnlineExperienceBuffer,
     TelemetryCalibrator,
 )
+from project_marl.orchestrator.a2a import (
+    A2ATaskManager,
+    A2ATaskSubmission,
+    A2ATaskRecord,
+    build_agent_card,
+)
 from project_marl.orchestrator.api import create_app, app
 
 __all__ = [
@@ -20,6 +26,10 @@ __all__ = [
     "MARLStepDecision",
     "OnlineExperienceBuffer",
     "TelemetryCalibrator",
+    "A2ATaskManager",
+    "A2ATaskSubmission",
+    "A2ATaskRecord",
+    "build_agent_card",
     "create_app",
     "app",
 ]
